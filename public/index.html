@@ -1,0 +1,716 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DDNS Updater — Standalone HTML</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --card: #111a2e;
+      --text: #e6edf7;
+      --muted: #8b9bb4;
+      --border: #233149;
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+      --secondary: #1b2740;
+      --secondary-hover: #243356;
+      --danger: #ef4444;
+      --ok: #22c55e;
+      --input-bg: #0f172a;
+      --input-text: #e6edf7;
+      --status-bg: #0a0f1c;
+      --status-text: #d8e2f0;
+    }
+    html[data-theme="light"] {
+      --bg: #f4f6f9;
+      --card: #ffffff;
+      --text: #18202c;
+      --muted: #5c6b7e;
+      --border: #d7dee8;
+      --accent: #2563eb;
+      --accent-hover: #1d4ed8;
+      --secondary: #eef2f6;
+      --secondary-hover: #e2e8f0;
+      --danger: #b91c1c;
+      --ok: #15803d;
+      --input-bg: #ffffff;
+      --input-text: #18202c;
+      --status-bg: #0f172a;
+      --status-text: #e2e8f0;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: Segoe UI, Roboto, Arial, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 14px;
+      transition: background 0.2s, color 0.2s;
+    }
+    .hidden { display: none !important; }
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 14px;
+      margin-bottom: 12px;
+    }
+    .topbar-left, .topbar-right {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+    .topbar-title { font-weight: 700; font-size: 16px; }
+    .muted { color: var(--muted); font-size: 12.5px; }
+    button {
+      border: 1px solid transparent;
+      border-radius: 6px;
+      padding: 6px 11px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
+    .btn-primary { background: var(--accent); color: #fff; }
+    .btn-primary:hover:not(:disabled) { background: var(--accent-hover); }
+    .btn-secondary { background: var(--secondary); color: var(--text); border-color: var(--border); }
+    .btn-secondary:hover:not(:disabled) { background: var(--secondary-hover); }
+    .btn-danger { background: var(--danger); color: #fff; padding: 4px 8px; font-size: 12px; }
+    .auth-box {
+      max-width: 420px;
+      margin: 48px auto;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .auth-box h2 { margin: 0; font-size: 18px; }
+    .rules-list {
+      margin: 0;
+      padding-left: 18px;
+      font-size: 12px;
+      color: var(--muted);
+      line-height: 1.5;
+    }
+    .error-text { color: var(--danger); font-size: 12.5px; font-weight: 600; min-height: 18px; }
+    .ok-text { color: var(--ok); font-size: 12.5px; font-weight: 600; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(275px, 1fr)); gap: 10px; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 5px;
+      font-weight: 700;
+      font-size: 14px;
+    }
+    label { display: block; font-size: 12px; font-weight: 600; margin-bottom: 2px; color: var(--text); }
+    .row-inline { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+    input[type="text"],
+    input[type="password"],
+    select {
+      width: 100%;
+      padding: 6px 8px;
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      font-size: 13px;
+      background: var(--input-bg);
+      color: var(--input-text);
+    }
+    .btn-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; margin-top: 2px; }
+    .counter { font-size: 12.5px; font-weight: 700; color: var(--text); }
+    pre.status-box {
+      margin: 0;
+      padding: 8px;
+      background: var(--status-bg);
+      color: var(--status-text);
+      border-radius: 6px;
+      font-size: 12px;
+      line-height: 1.42;
+      white-space: pre-wrap;
+      word-break: break-word;
+      min-height: 124px;
+    }
+    .theme-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      cursor: pointer;
+      user-select: none;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--muted);
+    }
+    .switch {
+      position: relative;
+      display: inline-block;
+      width: 38px;
+      height: 20px;
+      flex: 0 0 auto;
+    }
+    .switch input { opacity: 0; width: 0; height: 0; }
+    .slider {
+      position: absolute;
+      cursor: pointer;
+      inset: 0;
+      background: var(--border);
+      border-radius: 20px;
+      transition: background 0.2s;
+    }
+    .slider::before {
+      content: "";
+      position: absolute;
+      height: 14px;
+      width: 14px;
+      left: 3px;
+      top: 3px;
+      background: var(--text);
+      border-radius: 50%;
+      transition: transform 0.2s;
+    }
+    .switch input:checked + .slider { background: var(--accent); }
+    .switch input:checked + .slider::before { transform: translateX(18px); }
+  </style>
+</head>
+<body>
+  <div id="loginView" class="auth-box">
+    <h2>DDNS Updater Login</h2>
+    <p class="muted" style="margin:0;">Default credentials: <b>Admin</b> / <b>Admin</b> (password must be changed on first login).</p>
+    <div>
+      <label for="workerHostInput">Worker Base URL</label>
+      <input type="text" id="workerHostInput" placeholder="https://your-worker.workers.dev" />
+    </div>
+    <div>
+      <label for="loginUser">Username</label>
+      <input type="text" id="loginUser" placeholder="Username" autocomplete="username" />
+    </div>
+    <div>
+      <label for="loginPass">Password</label>
+      <input type="password" id="loginPass" placeholder="Enter password" autocomplete="current-password" />
+    </div>
+    <div class="error-text" id="loginError"></div>
+    <button class="btn-primary" id="loginBtn" type="button">Login</button>
+  </div>
+
+  <div id="changePassView" class="auth-box hidden">
+    <h2>Change Default Password</h2>
+    <p class="muted" style="margin:0;">You must set a new password before accessing the DDNS control panel.</p>
+    <ul class="rules-list">
+      <li>Minimum 8 characters</li>
+      <li>At least 1 capital (uppercase) letter (A–Z)</li>
+      <li>At least 1 small (lowercase) letter (a–z)</li>
+      <li>At least 1 number (0–9)</li>
+      <li>At least 1 symbol (e.g. !@#$%^&*)</li>
+    </ul>
+    <div>
+      <label for="newPass1">New Password</label>
+      <input type="password" id="newPass1" autocomplete="new-password" />
+    </div>
+    <div>
+      <label for="newPass2">Confirm New Password</label>
+      <input type="password" id="newPass2" autocomplete="new-password" />
+    </div>
+    <div class="error-text" id="changePassError"></div>
+    <button class="btn-primary" id="changePassBtn" type="button">Update Password & Continue</button>
+  </div>
+
+  <div id="appView" class="hidden">
+    <div class="topbar">
+      <div class="topbar-left">
+        <span class="topbar-title">DDNS Updater</span>
+        <button class="btn-primary" id="saveAllBtn" type="button">Save Parameters</button>
+        <button class="btn-secondary" id="addSlotBtn" type="button">+ Add Updater</button>
+        <span class="muted" id="saveStatus">Encrypted KV storage ready</span>
+      </div>
+      <div class="topbar-right">
+        <label class="theme-toggle" for="themeSwitch" title="Toggle dark / light mode">
+          <span>Dark</span>
+          <span class="switch">
+            <input type="checkbox" id="themeSwitch" checked />
+            <span class="slider"></span>
+          </span>
+        </label>
+        <span class="muted" id="userBadge"></span>
+        <button class="btn-secondary" id="logoutBtn" type="button">Logout</button>
+      </div>
+    </div>
+    <div class="grid" id="cardsGrid"></div>
+  </div>
+
+  <script>
+    const SESSION_KEY = "ddns_standalone_session_token_v1";
+    const BASE_URL_KEY = "ddns_standalone_worker_base_v1";
+    const THEME_KEY = "ddns_standalone_theme_v1";
+    const INTERVAL_MS = 3600 * 1000;
+    const TTL_CHOICES = [
+      ["Auto", 1], ["1 min", 60], ["2 min", 120], ["5 min", 300], ["10 min", 600],
+      ["15 min", 900], ["30 min", 1800], ["1 hr", 3600], ["2 hr", 7200],
+      ["5 hr", 18000], ["12 hr", 43200], ["1 day", 86400],
+    ];
+
+    let sessionToken = sessionStorage.getItem(SESSION_KEY) || "";
+    let slots = [];
+    const checkTimers = new Map();
+
+    function applyTheme(theme) {
+      document.documentElement.setAttribute("data-theme", theme);
+      localStorage.setItem(THEME_KEY, theme);
+    }
+
+    // Default to dark mode unless the user has explicitly chosen light.
+    const savedTheme = localStorage.getItem(THEME_KEY);
+    applyTheme(savedTheme === "light" ? "light" : "dark");
+
+    function emptySlot() {
+      return { enabled: true, hostname: "", worker: getBaseUrl(), secret: "", ip: "", ttl: 1 };
+    }
+
+    function normalizeWorkerUrl(raw, fallback = "") {
+      const trimmed = (raw || "").trim().replace(/\/+$/, "");
+      if (!trimmed) return fallback;
+      if (!/^https?:\/\//i.test(trimmed)) return "https://" + trimmed;
+      return trimmed;
+    }
+
+    function getBaseUrl() {
+      const fromInput = normalizeWorkerUrl(document.getElementById("workerHostInput").value, "");
+      if (fromInput) {
+        localStorage.setItem(BASE_URL_KEY, fromInput);
+        return fromInput;
+      }
+      const saved = normalizeWorkerUrl(localStorage.getItem(BASE_URL_KEY) || "", "");
+      if (saved) return saved;
+      if (window.location.protocol.startsWith("http")) return window.location.origin;
+      return "";
+    }
+
+    document.getElementById("workerHostInput").value =
+      localStorage.getItem(BASE_URL_KEY) ||
+      (window.location.protocol.startsWith("http") ? window.location.origin : "");
+
+    function nowStamp() {
+      const d = new Date();
+      const pad = (n) => String(n).padStart(2, "0");
+      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+    }
+
+    function formatRemaining(seconds) {
+      const secs = Math.max(0, Math.floor(seconds));
+      const hrs = Math.floor(secs / 3600);
+      const mins = Math.floor((secs % 3600) / 60);
+      return `${secs.toLocaleString()}s (${hrs} Hour ${mins} Minutes)`;
+    }
+
+    // Formats only the actual DNS record TTL returned by the Worker (never the dropdown or a countdown).
+    function formatRecordTtl(ttl) {
+      if (ttl === undefined || ttl === null || ttl === "") return "-";
+      const num = Number(ttl);
+      if (!Number.isFinite(num) || num <= 0) return "-";
+      if (num === 1) return "Auto";
+      const matched = TTL_CHOICES.find(([, s]) => s === Math.floor(num));
+      return matched ? matched[0] : `${Math.floor(num)}s`;
+    }
+
+    function escapeAttr(str) {
+      return String(str || "")
+        .replace(/&/g, "&amp;")
+        .replace(/"/g, "&quot;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;");
+    }
+
+    function validatePasswordClient(pw) {
+      if (typeof pw !== "string" || pw.length < 8) return "Password must be at least 8 characters.";
+      if (!/[A-Z]/.test(pw)) return "Password must contain at least one capital letter.";
+      if (!/[a-z]/.test(pw)) return "Password must contain at least one small letter.";
+      if (!/[0-9]/.test(pw)) return "Password must contain at least one number.";
+      if (!/[^A-Za-z0-9]/.test(pw)) return "Password must contain at least one symbol.";
+      return null;
+    }
+
+    async function apiPost(path, body, useAuth = true) {
+      const base = getBaseUrl();
+      if (!base) return { status: 400, ok: false, data: { error: "Enter your Worker Base URL first." } };
+      const headers = { "Content-Type": "application/json" };
+      if (useAuth && sessionToken) headers["Authorization"] = "Bearer " + sessionToken;
+      const res = await fetch(base + path, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body || {}),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 401 && useAuth) {
+        sessionToken = "";
+        sessionStorage.removeItem(SESSION_KEY);
+        showView("login");
+      }
+      return { status: res.status, ok: res.ok && data.ok !== false, data };
+    }
+
+    function showView(view) {
+      document.getElementById("loginView").classList.toggle("hidden", view !== "login");
+      document.getElementById("changePassView").classList.toggle("hidden", view !== "changePass");
+      document.getElementById("appView").classList.toggle("hidden", view !== "app");
+    }
+
+    async function handleLogin() {
+      const errEl = document.getElementById("loginError");
+      errEl.textContent = "";
+      const username = document.getElementById("loginUser").value.trim();
+      const password = document.getElementById("loginPass").value;
+
+      const { ok, data } = await apiPost("/api/login", { username, password }, false);
+      if (!ok) {
+        errEl.textContent = data.error || "Invalid username or password.";
+        return;
+      }
+
+      sessionToken = data.token;
+      sessionStorage.setItem(SESSION_KEY, sessionToken);
+      document.getElementById("userBadge").textContent = "User: " + data.username;
+
+      if (data.mustChangePassword) {
+        showView("changePass");
+      } else {
+        showView("app");
+        await loadStateFromKv();
+      }
+    }
+
+    async function handleChangePassword() {
+      const errEl = document.getElementById("changePassError");
+      errEl.textContent = "";
+      const p1 = document.getElementById("newPass1").value;
+      const p2 = document.getElementById("newPass2").value;
+
+      const ruleErr = validatePasswordClient(p1);
+      if (ruleErr) { errEl.textContent = ruleErr; return; }
+      if (p1 !== p2) { errEl.textContent = "Passwords do not match."; return; }
+
+      const { ok, data } = await apiPost("/api/change-password", { newPassword: p1 }, true);
+      if (!ok) {
+        errEl.textContent = data.error || "Failed to update password.";
+        return;
+      }
+
+      document.getElementById("newPass1").value = "";
+      document.getElementById("newPass2").value = "";
+      showView("app");
+      await loadStateFromKv();
+    }
+
+    async function loadStateFromKv() {
+      const fallbackWorker = getBaseUrl();
+      const { ok, data } = await apiPost("/api/state/get", {}, true);
+      if (!ok) {
+        document.getElementById("saveStatus").textContent = "KV load error: " + (data.error || "");
+        return;
+      }
+      if (data.mustChangePassword) { showView("changePass"); return; }
+
+      const list = Array.isArray(data.slots) && data.slots.length > 0 ? data.slots : [];
+      slots = list.length
+        ? list.map((s) => ({
+            enabled: s.enabled !== false,
+            hostname: String(s.hostname || ""),
+            worker: String(s.worker || fallbackWorker),
+            secret: String(s.secret || ""),
+            ip: String(s.ip || ""),
+            ttl: Number(s.ttl) || 1,
+          }))
+        : [emptySlot()];
+
+      renderGrid();
+      document.getElementById("saveStatus").textContent = "Loaded from encrypted KV";
+    }
+
+    async function saveStateToKv(showMsg = true) {
+      const fallbackWorker = getBaseUrl();
+      slots = slots.map((s) => ({
+        enabled: Boolean(s.enabled),
+        hostname: s.hostname.trim(),
+        worker: normalizeWorkerUrl(s.worker, fallbackWorker),
+        secret: s.secret.trim(),
+        ip: s.ip.trim(),
+        ttl: Number(s.ttl) || 1,
+      }));
+
+      const { ok, data } = await apiPost("/api/state/save", { slots }, true);
+      const statusEl = document.getElementById("saveStatus");
+      if (!ok) {
+        statusEl.innerHTML = `<span class="error-text">KV save failed: ${escapeAttr(data.error || "Error")}</span>`;
+        return;
+      }
+      if (showMsg) {
+        statusEl.innerHTML = `<span class="ok-text">Saved (encrypted) at ${new Date().toLocaleTimeString()}</span>`;
+      }
+    }
+
+    function setCounterText(idx, text) {
+      const el = document.getElementById(`counter-${idx}`);
+      if (el) el.textContent = text;
+    }
+
+    function setStatusText(idx, text) {
+      const el = document.getElementById(`status-${idx}`);
+      if (el) el.textContent = text;
+    }
+
+    function startCheckCountdown(idx) {
+      const prev = checkTimers.get(idx);
+      if (prev) clearInterval(prev);
+      const nextAt = Date.now() + INTERVAL_MS;
+      const tick = () => {
+        const remSec = Math.ceil((nextAt - Date.now()) / 1000);
+        if (remSec <= 0) {
+          clearInterval(checkTimers.get(idx));
+          checkTimers.delete(idx);
+          setCounterText(idx, "Counter: Idle (checking now)");
+          if (slots[idx] && slots[idx].enabled && slots[idx].hostname.trim()) runAction(idx, "update");
+        } else {
+          setCounterText(idx, "Next check in: " + formatRemaining(remSec));
+        }
+      };
+      tick();
+      checkTimers.set(idx, setInterval(tick, 250));
+    }
+
+    async function runAction(idx, action) {
+      const slot = slots[idx];
+      if (!slot) return;
+      const hostname = slot.hostname.trim();
+      if (!hostname) {
+        setStatusText(idx, `[${nowStamp()}] Error\nHostname is empty.`);
+        return;
+      }
+
+      const workerUrl = normalizeWorkerUrl(slot.worker, getBaseUrl());
+      const card = document.getElementById(`card-${idx}`);
+      const btns = card ? card.querySelectorAll("button.act-btn") : [];
+      btns.forEach((b) => (b.disabled = true));
+      setStatusText(idx, `[${nowStamp()}] Working on ${hostname}...`);
+
+      try {
+        const res = await fetch(workerUrl, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Authorization": "Bearer " + slot.secret.trim(),
+          },
+          body: JSON.stringify({
+            action,
+            hostname,
+            ip: slot.ip.trim(),
+            ttl: Number(slot.ttl) || 1,
+          }),
+        });
+
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || data.ok === false) throw new Error(data.error || `HTTP ${res.status}`);
+
+        if (!slot.ip.trim() && data.ip) {
+          slot.ip = data.ip;
+          const ipInput = document.getElementById(`ip-${idx}`);
+          if (ipInput) ipInput.value = data.ip;
+        }
+
+        const ttlDisplay = formatRecordTtl(data.ttl);
+
+        if (action === "check") {
+          setStatusText(
+            idx,
+            `[${nowStamp()}] Check Complete (${hostname})\n` +
+            `Record Type         : ${data.record_type || "-"}\n` +
+            `Proxy Status        : ${data.proxy_status || "-"}\n` +
+            `Configured DNS IP   : ${data.configured_ip || "None"}\n` +
+            `Current External IP : ${data.external_ip || "-"}\n` +
+            `Record TTL          : ${ttlDisplay}\n` +
+            `Result              : ${data.match ? "Match" : "Mismatch"} (no update)`
+          );
+        } else {
+          const modeLabel = action === "force_update" ? "Force Update" : "IP Update";
+          if (action === "force_update" || data.updated) startCheckCountdown(idx);
+          setStatusText(
+            idx,
+            `[${nowStamp()}] ${modeLabel} (${hostname})\n` +
+            `Record Type            : ${data.record_type || "A"}\n` +
+            `Proxy Status           : ${data.proxy_status || "-"}\n` +
+            `Previous Configured IP : ${data.previous_ip || "None"}\n` +
+            `New updated IP is      : ${data.ip || "-"}\n` +
+            `Record TTL             : ${ttlDisplay}\n` +
+            `Status                 : ${data.updated ? "Updated on Cloudflare" : "No update needed"}`
+          );
+        }
+      } catch (err) {
+        setStatusText(idx, `[${nowStamp()}] Error (${hostname})\nDetails : ${err.message}`);
+      } finally {
+        btns.forEach((b) => (b.disabled = false));
+      }
+    }
+
+    function clearAllTimers() {
+      for (const t of checkTimers.values()) clearInterval(t);
+      checkTimers.clear();
+    }
+
+    function removeSlot(idx) {
+      slots = slots.length <= 1 ? [emptySlot()] : (slots.splice(idx, 1), slots);
+      clearAllTimers();
+      renderGrid();
+      saveStateToKv(true);
+    }
+
+    function bind(id, evt, handler) {
+      const el = document.getElementById(id);
+      if (el) el.addEventListener(evt, handler);
+    }
+
+    function renderGrid() {
+      const grid = document.getElementById("cardsGrid");
+      grid.innerHTML = "";
+
+      slots.forEach((slot, idx) => {
+        const card = document.createElement("div");
+        card.className = "card";
+        card.id = `card-${idx}`;
+
+        const ttlOptionsHtml = TTL_CHOICES
+          .map(([label, secs]) => `<option value="${secs}" ${Number(slot.ttl) === secs ? "selected" : ""}>${label}</option>`)
+          .join("");
+
+        card.innerHTML = `
+          <div class="card-head">
+            <span>Updater ${idx + 1}</span>
+            <div style="display:flex;align-items:center;gap:8px;">
+              <label style="margin:0;display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-weight:600;">
+                <input type="checkbox" ${slot.enabled ? "checked" : ""} id="en-${idx}" />
+                Enabled
+              </label>
+              <button class="btn-danger" type="button" id="rm-${idx}" title="Remove Updater">Remove</button>
+            </div>
+          </div>
+          <div>
+            <label for="host-${idx}">Hostname:</label>
+            <input type="text" id="host-${idx}" placeholder="ddns.example.com" value="${escapeAttr(slot.hostname)}" />
+          </div>
+          <div>
+            <label for="worker-${idx}">Worker Domain / URL:</label>
+            <input type="text" id="worker-${idx}" value="${escapeAttr(slot.worker)}" />
+          </div>
+          <div>
+            <div class="row-inline">
+              <label for="secret-${idx}" style="margin:0;">DDNS Secret:</label>
+              <label style="margin:0;display:inline-flex;align-items:center;gap:4px;font-weight:400;cursor:pointer;">
+                <input type="checkbox" id="showsec-${idx}" /> Show
+              </label>
+            </div>
+            <input type="password" id="secret-${idx}" value="${escapeAttr(slot.secret)}" />
+          </div>
+          <div>
+            <label for="ip-${idx}">IP Address (Custom or Checked):</label>
+            <input type="text" id="ip-${idx}" placeholder="Leave blank for detected IP" value="${escapeAttr(slot.ip)}" />
+          </div>
+          <div>
+            <label for="ttl-${idx}">TTL:</label>
+            <select id="ttl-${idx}">${ttlOptionsHtml}</select>
+          </div>
+          <div class="btn-row">
+            <button class="btn-primary act-btn" type="button" id="upd-${idx}">Update</button>
+            <button class="btn-secondary act-btn" type="button" id="force-${idx}">Force Update</button>
+            <button class="btn-secondary act-btn" type="button" id="chk-${idx}">Check</button>
+          </div>
+          <div class="counter" id="counter-${idx}">Counter: Idle (no update yet)</div>
+          <pre class="status-box" id="status-${idx}">[${nowStamp()}] Ready
+Record Type         : -
+Proxy Status        : -
+Configured DNS IP   : -
+Current External IP : -
+Record TTL          : -</pre>
+        `;
+
+        grid.appendChild(card);
+
+        bind(`en-${idx}`, "change", (e) => { slots[idx].enabled = e.target.checked; });
+        bind(`rm-${idx}`, "click", () => removeSlot(idx));
+        bind(`host-${idx}`, "input", (e) => { slots[idx].hostname = e.target.value; });
+        bind(`worker-${idx}`, "input", (e) => { slots[idx].worker = e.target.value; });
+        bind(`secret-${idx}`, "input", (e) => { slots[idx].secret = e.target.value; });
+        bind(`ip-${idx}`, "input", (e) => { slots[idx].ip = e.target.value; });
+        bind(`ttl-${idx}`, "change", (e) => { slots[idx].ttl = Number(e.target.value) || 1; });
+        bind(`showsec-${idx}`, "change", (e) => {
+          document.getElementById(`secret-${idx}`).type = e.target.checked ? "text" : "password";
+        });
+        bind(`upd-${idx}`, "click", () => runAction(idx, "update"));
+        bind(`force-${idx}`, "click", () => runAction(idx, "force_update"));
+        bind(`chk-${idx}`, "click", () => runAction(idx, "check"));
+      });
+    }
+
+    document.getElementById("themeSwitch").checked = document.documentElement.getAttribute("data-theme") !== "light";
+    document.getElementById("themeSwitch").addEventListener("change", (e) => {
+      applyTheme(e.target.checked ? "dark" : "light");
+    });
+
+    document.getElementById("loginBtn").addEventListener("click", handleLogin);
+    document.getElementById("loginPass").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") handleLogin();
+    });
+    document.getElementById("changePassBtn").addEventListener("click", handleChangePassword);
+
+    document.getElementById("saveAllBtn").addEventListener("click", () => saveStateToKv(true));
+    document.getElementById("addSlotBtn").addEventListener("click", () => {
+      slots.push(emptySlot());
+      renderGrid();
+    });
+    document.getElementById("logoutBtn").addEventListener("click", () => {
+      sessionToken = "";
+      sessionStorage.removeItem(SESSION_KEY);
+      clearAllTimers();
+
+      // Clear the credential fields so nothing is pre-filled on next login.
+      document.getElementById("loginUser").value = "";
+      document.getElementById("loginPass").value = "";
+      document.getElementById("loginError").textContent = "";
+      document.getElementById("newPass1").value = "";
+      document.getElementById("newPass2").value = "";
+      document.getElementById("changePassError").textContent = "";
+      document.getElementById("userBadge").textContent = "";
+
+      showView("login");
+    });
+
+    (async function init() {
+      if (!sessionToken) { showView("login"); return; }
+      const { ok, data } = await apiPost("/api/state/get", {}, true);
+      if (!ok) { showView("login"); return; }
+      document.getElementById("userBadge").textContent = "User: " + (data.username || "Admin");
+      if (data.mustChangePassword) {
+        showView("changePass");
+      } else {
+        showView("app");
+        await loadStateFromKv();
+      }
+    })();
+  </script>
+</body>
+</html>
