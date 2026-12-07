@@ -163,6 +163,92 @@ def _normalize_ttl_label(raw: object) -> str:
     return label if label in TTL_LABEL_TO_SECONDS else ""
 
 
+def _is_entry_editable(widget: tk.Misc) -> bool:
+    try:
+        states = widget.state()
+    except tk.TclError:
+        return False
+    return "disabled" not in states and "readonly" not in states
+
+
+def _has_entry_selection(widget: tk.Entry) -> bool:
+    try:
+        return bool(widget.selection_present())
+    except tk.TclError:
+        return False
+
+
+def _clipboard_has_text(widget: tk.Misc) -> bool:
+    try:
+        return bool(widget.clipboard_get())
+    except tk.TclError:
+        return False
+
+
+def _entry_cut(widget: tk.Entry) -> None:
+    if not _is_entry_editable(widget) or not _has_entry_selection(widget):
+        return
+    widget.event_generate("<<Cut>>")
+
+
+def _entry_copy(widget: tk.Entry) -> None:
+    if not _has_entry_selection(widget):
+        return
+    widget.event_generate("<<Copy>>")
+
+
+def _entry_paste(widget: tk.Entry) -> None:
+    if not _is_entry_editable(widget) or not _clipboard_has_text(widget):
+        return
+    widget.event_generate("<<Paste>>")
+
+
+def _entry_delete(widget: tk.Entry) -> None:
+    if not _is_entry_editable(widget):
+        return
+    if _has_entry_selection(widget):
+        widget.delete(tk.SEL_FIRST, tk.SEL_LAST)
+    else:
+        try:
+            widget.delete(tk.INSERT)
+        except tk.TclError:
+            pass
+
+
+def _entry_select_all(widget: tk.Entry) -> None:
+    widget.select_range(0, tk.END)
+    widget.icursor(tk.END)
+
+
+def attach_edit_context_menu(widget: tk.Entry) -> None:
+    menu = tk.Menu(widget, tearoff=0)
+    menu.add_command(label="Cut", command=lambda w=widget: _entry_cut(w))
+    menu.add_command(label="Copy", command=lambda w=widget: _entry_copy(w))
+    menu.add_command(label="Paste", command=lambda w=widget: _entry_paste(w))
+    menu.add_command(label="Delete", command=lambda w=widget: _entry_delete(w))
+    menu.add_separator()
+    menu.add_command(label="Select All", command=lambda w=widget: _entry_select_all(w))
+
+    def show_menu(event: tk.Event) -> str:
+        widget.focus_set()
+        editable = _is_entry_editable(widget)
+        has_sel = _has_entry_selection(widget)
+        has_clip = _clipboard_has_text(widget)
+        has_text = bool(widget.get())
+
+        menu.entryconfigure("Cut", state=(tk.NORMAL if (editable and has_sel) else tk.DISABLED))
+        menu.entryconfigure("Copy", state=(tk.NORMAL if has_sel else tk.DISABLED))
+        menu.entryconfigure("Paste", state=(tk.NORMAL if (editable and has_clip) else tk.DISABLED))
+        menu.entryconfigure("Delete", state=(tk.NORMAL if (editable and (has_sel or has_text)) else tk.DISABLED))
+        menu.entryconfigure("Select All", state=(tk.NORMAL if has_text else tk.DISABLED))
+
+        menu.tk_popup(event.x_root, event.y_root)
+        return "break"
+
+    widget.bind("<Button-3>", show_menu, add="+")
+    widget.bind("<Button-2>", show_menu, add="+")
+
+
 def load_all_parameters() -> tuple[int, list[dict]]:
     config = configparser.ConfigParser()
     ini_exists = os.path.exists(INI_PATH)
@@ -414,10 +500,14 @@ class UpdaterColumnUI:
         self.card.columnconfigure(0, weight=1)
 
         ttk.Label(self.card, text="Hostname:").grid(row=0, column=0, sticky=tk.W, pady=(1, 1))
-        ttk.Entry(self.card, textvariable=self.hostname_var, width=28).grid(row=1, column=0, sticky=tk.EW, pady=(0, 4))
+        self.hostname_entry = ttk.Entry(self.card, textvariable=self.hostname_var, width=28)
+        self.hostname_entry.grid(row=1, column=0, sticky=tk.EW, pady=(0, 4))
+        attach_edit_context_menu(self.hostname_entry)
 
         ttk.Label(self.card, text="Worker Domain / URL:").grid(row=2, column=0, sticky=tk.W, pady=(1, 1))
-        ttk.Entry(self.card, textvariable=self.worker_var, width=28).grid(row=3, column=0, sticky=tk.EW, pady=(0, 4))
+        self.worker_entry = ttk.Entry(self.card, textvariable=self.worker_var, width=28)
+        self.worker_entry.grid(row=3, column=0, sticky=tk.EW, pady=(0, 4))
+        attach_edit_context_menu(self.worker_entry)
 
         secret_hdr = ttk.Frame(self.card)
         secret_hdr.grid(row=4, column=0, sticky=tk.EW, pady=(1, 1))
@@ -431,10 +521,12 @@ class UpdaterColumnUI:
 
         self.secret_entry = ttk.Entry(self.card, textvariable=self.secret_var, show="*", width=28)
         self.secret_entry.grid(row=5, column=0, sticky=tk.EW, pady=(0, 4))
+        attach_edit_context_menu(self.secret_entry)
 
         ttk.Label(self.card, text="IP Address (Custom or Checked):").grid(row=6, column=0, sticky=tk.W, pady=(1, 1))
         self.ip_entry = ttk.Entry(self.card, textvariable=self.ip_var, width=28)
         self.ip_entry.grid(row=7, column=0, sticky=tk.EW, pady=(0, 4))
+        attach_edit_context_menu(self.ip_entry)
 
         ttl_row = ttk.Frame(self.card)
         ttl_row.grid(row=8, column=0, sticky=tk.EW, pady=(0, 6))
