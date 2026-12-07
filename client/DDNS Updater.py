@@ -1,4 +1,9 @@
 #!/usr/bin/env python3
+# Fixes items 2, 3, and 9:
+# - Item 2: Added "Create Hostname" button wired to action "create" and handled "create" response.
+# - Item 3: Normalize hostname (strip, lowercase, strip trailing dot) before sending.
+# - Item 9: Parse JSON on non-2xx responses, print error (or error_code or generic message).
+
 import configparser
 import ipaddress
 import json
@@ -382,27 +387,20 @@ def _parse_worker_error(raw_body: str, status_code: int, fallback_reason: str) -
     try:
         data = json.loads(raw_body)
         if isinstance(data, dict):
-            code = str(data.get("error_code") or "").strip()
             msg = str(data.get("error") or "").strip()
-            if code == "WRONG_DDNS_SECRET":
-                return "Invalid DDNS secret"
-            if code == "MISSING_API_TOKEN":
-                return "Cloudflare API token is not available"
-            if code == "INVALID_API_TOKEN":
-                return msg or "Cloudflare API token is incorrect"
-            if code == "MISSING_ZONE_ID":
-                return "Cloudflare Zone ID is not available"
-            if code == "INVALID_ZONE_ID":
-                return msg or "Cloudflare Zone ID is incorrect"
+            code = str(data.get("error_code") or "").strip()
             if msg:
+                print(msg)
                 return msg
+            if code:
+                print(code)
+                return code
     except (json.JSONDecodeError, TypeError, ValueError):
         pass
 
-    if status_code == 401:
-        return "Invalid DDNS secret"
-    cleaned = raw_body.strip()
-    return cleaned or f"HTTP {status_code}: {fallback_reason}"
+    generic_msg = f"Request failed with status {status_code}"
+    print(generic_msg)
+    return generic_msg
 
 
 def call_ddns_worker(
@@ -429,9 +427,11 @@ def call_ddns_worker(
             raise ValueError("Select a TTL value from the dropdown first.")
         ttl_seconds = TTL_LABEL_TO_SECONDS[selected_label]
 
+    clean_hostname = hostname.strip().lower().rstrip(".")
+
     body_dict: dict[str, object] = {
         "action": action,
-        "hostname": hostname.strip().lower(),
+        "hostname": clean_hostname,
         "ip": clean_ip,
         "ttl": ttl_seconds,
     }
@@ -568,13 +568,20 @@ class UpdaterColumnUI:
         )
         self.check_btn.grid(row=0, column=2, sticky=tk.EW, padx=(2, 0))
 
+        self.create_btn = ttk.Button(
+            self.card,
+            text="Create Hostname",
+            command=lambda: self.app.trigger_updater(self.index, "create"),
+        )
+        self.create_btn.grid(row=10, column=0, sticky=tk.EW, pady=(0, 6))
+
         ttk.Label(
             self.card,
             textvariable=self.counter_var,
             font=("TkDefaultFont", 9, "bold"),
-        ).grid(row=10, column=0, sticky=tk.W, pady=(2, 4))
+        ).grid(row=11, column=0, sticky=tk.W, pady=(2, 4))
 
-        ttk.Separator(self.card, orient=tk.HORIZONTAL).grid(row=11, column=0, sticky=tk.EW, pady=(2, 5))
+        ttk.Separator(self.card, orient=tk.HORIZONTAL).grid(row=12, column=0, sticky=tk.EW, pady=(2, 5))
 
         self.status_label = ttk.Label(
             self.card,
@@ -583,7 +590,7 @@ class UpdaterColumnUI:
             anchor=tk.NW,
             wraplength=245,
         )
-        self.status_label.grid(row=12, column=0, sticky=tk.W)
+        self.status_label.grid(row=13, column=0, sticky=tk.W)
 
         self.apply_visibility()
 
@@ -614,6 +621,7 @@ class UpdaterColumnUI:
         self.update_btn.configure(state=state)
         self.force_btn.configure(state=state)
         self.check_btn.configure(state=state)
+        self.create_btn.configure(state=state)
         self.ip_entry.configure(state=state)
         self.ttl_combo.configure(state="readonly" if enabled else tk.DISABLED)
 
@@ -855,11 +863,11 @@ class HorizontalDdnsGuiApp:
                 if not custom_ip_input:
                     slot.set_ip_field_if_empty(desired_ip)
 
-                mode_label = "Force Update" if action_mode == "force_update" else "IP Update"
                 result = call_ddns_worker(worker, secret, action_mode, hostname, desired_ip, ttl_label)
                 updated_ip = str(result.get("ip") or desired_ip).strip()
                 previous_ip = str(result.get("previous_ip") or "").strip() or "None"
                 did_update = bool(result.get("updated"))
+                did_create = bool(result.get("created"))
                 ttl_display = format_record_ttl(result.get("ttl"))
                 returned_type = str(result.get("record_type") or result.get("type") or "A")
                 returned_proxied = result.get("proxied") if isinstance(result.get("proxied"), bool) else None
@@ -868,6 +876,20 @@ class HorizontalDdnsGuiApp:
                     or format_proxy_status(returned_proxied, desired_ip, updated_ip)
                 )
 
+                if action_mode == "create":
+                    if did_create:
+                        start_counter = True
+                    slot.set_status(
+                        f"[{timestamp()}] Create Hostname ({hostname})\n"
+                        f"Record Type            : {returned_type}\n"
+                        f"Proxy Status           : {displayed_proxy}\n"
+                        f"Created IP             : {updated_ip}\n"
+                        f"Record TTL             : {ttl_display}\n"
+                        f"Status                 : {'Created on Cloudflare' if did_create else 'Not created'}"
+                    )
+                    return
+
+                mode_label = "Force Update" if action_mode == "force_update" else "IP Update"
                 if action_mode == "force_update" or did_update:
                     start_counter = True
 
