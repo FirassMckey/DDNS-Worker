@@ -19,9 +19,6 @@ run_worker_first = true
 binding = "DDNS_KV"
 id = "REPLACE_WITH_KV_ID"
 
-# Use this build command to make the kv namespace 
-# KV_ID=$(npx wrangler kv namespace list | node -e 'const fs=require("fs");const d=JSON.parse(fs.readFileSync(0,"utf8"));const n=d.find(x=>x.title==="DDNS_KV");if(n)console.log(n.id)'); [ -z "$KV_ID" ] && KV_ID=$(npx wrangler kv namespace create "DDNS_KV" | grep -oE "[a-f0-9]{32}" | head -n 1); sed -i "s/REPLACE_WITH_KV_ID/$KV_ID/g" wrangler.toml
-
 # Optional custom domain (uncomment and set when needed):
 # routes = [
 #   { pattern = "ddns.yourdomain.com", custom_domain = true }
