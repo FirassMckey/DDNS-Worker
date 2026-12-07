@@ -268,7 +268,6 @@
       ["5 hr", 18000], ["12 hr", 43200], ["1 day", 86400],
     ];
 
-    // sessionStorage is cleared when the browser/session closes; it persists across normal page reloads.
     let sessionToken = sessionStorage.getItem(SESSION_KEY) || "";
     let slots = [];
     const checkTimers = new Map();
@@ -278,7 +277,6 @@
       localStorage.setItem(THEME_KEY, theme);
     }
 
-    // Default to dark mode unless the user has explicitly chosen light.
     const savedTheme = localStorage.getItem(THEME_KEY);
     applyTheme(savedTheme === "light" ? "light" : "dark");
 
@@ -322,7 +320,6 @@
       return `${secs.toLocaleString()}s (${hrs} Hour ${mins} Minutes)`;
     }
 
-    // Formats only the actual DNS record TTL returned by the Worker (never the dropdown or a countdown).
     function formatRecordTtl(ttl) {
       if (ttl === undefined || ttl === null || ttl === "") return "-";
       const num = Number(ttl);
@@ -426,6 +423,11 @@
       if (!ok) {
         errEl.textContent = data.error || "Failed to update password.";
         return;
+      }
+
+      if (data.token) {
+        sessionToken = data.token;
+        sessionStorage.setItem(SESSION_KEY, sessionToken);
       }
 
       document.getElementById("newPass1").value = "";
@@ -709,7 +711,6 @@ Record TTL          : -</pre>
       sessionStorage.removeItem(SESSION_KEY);
       clearAllTimers();
 
-      // Clear the credential fields so nothing is pre-filled on next login.
       document.getElementById("loginUser").value = "";
       document.getElementById("loginPass").value = "";
       document.getElementById("loginError").textContent = "";
@@ -723,7 +724,6 @@ Record TTL          : -</pre>
 
     (async function init() {
       if (!sessionToken) { showView("login"); return; }
-      // Hide loginView immediately during session check so a simple refresh doesn't flash the login screen.
       document.getElementById("loginView").classList.add("hidden");
       const { ok, data } = await apiPost("/api/state/get", {}, true);
       if (!ok) { showView("login"); return; }

@@ -16,7 +16,6 @@ const TTL_ALLOWED = new Set(TTL_OPTIONS.map(([, s]) => s));
 
 const KV_AUTH_KEY = "gui:auth:v1";
 const KV_STATE_KEY = "gui:state:v1";
-const KV_SESSION_PREFIX = "gui:session:";
 const SESSION_TTL_SECONDS = 60 * 60 * 24;
 
 function isWebGuiEnabled(env) {
@@ -225,24 +224,62 @@ async function getOrInitAuthRecord(kv, kvEncKey) {
   return record;
 }
 
-async function createSession(kv, username, kvEncKey) {
-  const token = randomHex(32);
+async function getSessionSigningKey(kvEncKey, authRec) {
+  const material = kvEncKey || `${authRec.salt}:${authRec.passwordHash}`;
+  const keyBytes = new TextEncoder().encode(material);
+  return crypto.subtle.importKey(
+    "raw",
+    keyBytes,
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign", "verify"]
+  );
+}
+
+async function createSession(kv, username, kvEncKey, authRec) {
   const expiresAt = Date.now() + SESSION_TTL_SECONDS * 1000;
-  const sessionKey = `${KV_SESSION_PREFIX}${token}`;
-  await kvPutJson(kv, sessionKey, { username, expiresAt }, kvEncKey, {
-    expirationTtl: SESSION_TTL_SECONDS,
-  });
+  const payloadB64 = bytesToBase64(
+    new TextEncoder().encode(JSON.stringify({ u: username, exp: expiresAt }))
+  );
+  const signingKey = await getSessionSigningKey(kvEncKey, authRec);
+  const sigBuf = await crypto.subtle.sign(
+    "HMAC",
+    signingKey,
+    new TextEncoder().encode(payloadB64)
+  );
+  const token = `${payloadB64}.${bytesToBase64(new Uint8Array(sigBuf))}`;
   return { token, expiresAt };
 }
 
-async function getSession(kv, request, kvEncKey) {
+async function getSession(kv, request, kvEncKey, authRec) {
   const authHeader = (request.headers.get("Authorization") || "").trim();
   if (!authHeader.toLowerCase().startsWith("bearer ")) return null;
   const token = authHeader.slice(7).trim();
-  if (!token) return null;
-  const sess = await kvGetJson(kv, `${KV_SESSION_PREFIX}${token}`, kvEncKey);
-  if (!sess || !sess.expiresAt || Date.now() > sess.expiresAt) return null;
-  return sess;
+  const dotIdx = token.indexOf(".");
+  if (dotIdx <= 0) return null;
+
+  const payloadB64 = token.slice(0, dotIdx);
+  const sigB64 = token.slice(dotIdx + 1);
+  if (!payloadB64 || !sigB64) return null;
+
+  try {
+    const signingKey = await getSessionSigningKey(kvEncKey, authRec);
+    const sigBytes = base64ToBytes(sigB64);
+    const valid = await crypto.subtle.verify(
+      "HMAC",
+      signingKey,
+      sigBytes,
+      new TextEncoder().encode(payloadB64)
+    );
+    if (!valid) return null;
+
+    const decoded = JSON.parse(new TextDecoder().decode(base64ToBytes(payloadB64)));
+    if (!decoded?.u || !decoded?.exp || Date.now() > Number(decoded.exp)) return null;
+    if (authRec && decoded.u !== authRec.username) return null;
+    return { username: decoded.u, expiresAt: Number(decoded.exp) };
+  } catch (_) {
+    return null;
+  }
 }
 
 function jsonResponse(payload, status = 200) {
@@ -479,7 +516,7 @@ export default {
             return jsonResponse({ ok: false, error: "Invalid username or password." }, 401);
           }
 
-          const sess = await createSession(kv, authRec.username, kvEncKey);
+          const sess = await createSession(kv, authRec.username, kvEncKey, authRec);
           return jsonResponse({
             ok: true,
             token: sess.token,
@@ -491,9 +528,16 @@ export default {
         }
       }
 
+      let authRec = null;
+      try {
+        authRec = await getOrInitAuthRecord(kv, kvEncKey);
+      } catch (err) {
+        return jsonResponse({ ok: false, error: err?.message || "Auth lookup failed." }, 500);
+      }
+
       let sess = null;
       try {
-        sess = await getSession(kv, request, kvEncKey);
+        sess = await getSession(kv, request, kvEncKey, authRec);
       } catch (err) {
         return jsonResponse({ ok: false, error: err?.message || "Session check failed." }, 500);
       }
@@ -508,33 +552,23 @@ export default {
           if (errMsg) {
             return jsonResponse({ ok: false, error: errMsg }, 400);
           }
-          const authRec = await getOrInitAuthRecord(kv, kvEncKey);
           const newSalt = randomHex(16);
           const newHash = await sha256Hex(`${newSalt}:${newPassword}`);
-          await kvPutJson(
-            kv,
-            KV_AUTH_KEY,
-            {
-              ...authRec,
-              salt: newSalt,
-              passwordHash: newHash,
-              mustChangePassword: false,
-              updatedAt: new Date().toISOString(),
-            },
-            kvEncKey
-          );
-          return jsonResponse({ ok: true, mustChangePassword: false });
+          const updatedAuth = {
+            ...authRec,
+            salt: newSalt,
+            passwordHash: newHash,
+            mustChangePassword: false,
+            updatedAt: new Date().toISOString(),
+          };
+          await kvPutJson(kv, KV_AUTH_KEY, updatedAuth, kvEncKey);
+          const freshSess = await createSession(kv, updatedAuth.username, kvEncKey, updatedAuth);
+          return jsonResponse({ ok: true, mustChangePassword: false, token: freshSess.token });
         } catch (err) {
           return jsonResponse({ ok: false, error: err?.message || "Failed to update password." }, 500);
         }
       }
 
-      let authRec = null;
-      try {
-        authRec = await getOrInitAuthRecord(kv, kvEncKey);
-      } catch (err) {
-        return jsonResponse({ ok: false, error: err?.message || "Auth lookup failed." }, 500);
-      }
       if (authRec.mustChangePassword) {
         return jsonResponse({ ok: false, error: "Password change required before accessing state." }, 403);
       }
