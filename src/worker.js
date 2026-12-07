@@ -1,3 +1,12 @@
+// Fixes items 1, 2, 3, 4, 5, 6, 7:
+// - Item 1: updateCloudflareRecord() never creates records; returns 404 INVALID_HOSTNAME if not found.
+// - Item 2: Added "create" action (409 HOSTNAME_EXISTS if already exists, POST to create, returns created response).
+// - Item 3: normalizeHostname() strips whitespace, lowercases, and strips trailing dot everywhere.
+// - Item 4: Exact single-match enforcement on A record lookups (0 -> not found, >1 -> 400 AMBIGUOUS_RECORD).
+// - Item 5: Rate limit failed DDNS secret attempts via env.DDNS_RATE_LIMITER, log IP/timestamp/pathname, return 429 RATE_LIMITED.
+// - Item 6: getKvEncKey() throws if present and shorter than 32 characters.
+// - Item 7: Standardized DDNS endpoint error responses to { ok: false, error_code, error }.
+
 const TTL_OPTIONS = [
   ["Auto", 1],
   ["1 min", 60],
@@ -31,8 +40,18 @@ function getKv(env) {
   return env?.DDNS_KV || null;
 }
 
+// Item 6: Minimum length check for KV_ENC_KEY
 function getKvEncKey(env) {
-  return typeof env?.KV_ENC_KEY === "string" ? env.KV_ENC_KEY.trim() : "";
+  const key = typeof env?.KV_ENC_KEY === "string" ? env.KV_ENC_KEY.trim() : "";
+  if (key && key.length < 32) {
+    throw new Error("KV_ENC_KEY must be at least 32 characters long.");
+  }
+  return key;
+}
+
+// Item 3: Normalize hostname fully before any lookup or API call
+function normalizeHostname(raw) {
+  return String(raw || "").trim().toLowerCase().replace(/\.$/, "");
 }
 
 function assertRequiredSecrets(env, requireDdnsSecret = true) {
@@ -365,24 +384,68 @@ async function getDnsInfo(hostname) {
   return { ipv4, hasAaaa, recordType };
 }
 
-async function getAuthoritativeRecordMeta(apiToken, zoneId, hostname) {
+// Item 3 & Item 4: Normalize hostname and require exact single match
+async function listExactARecords(apiToken, zoneId, hostname) {
+  const cleanHost = normalizeHostname(hostname);
   const headers = {
     Authorization: `Bearer ${apiToken}`,
     "Content-Type": "application/json",
   };
-  const listUrl = `https://api.cloudflare.com/client/v4/zones/${encodeURIComponent(zoneId)}/dns_records?type=A&name=${encodeURIComponent(hostname)}`;
+  const listUrl = `https://api.cloudflare.com/client/v4/zones/${encodeURIComponent(zoneId)}/dns_records?type=A&name=${encodeURIComponent(cleanHost)}`;
   const resp = await fetch(listUrl, { headers });
   const data = await resp.json();
   if (!resp.ok || !data?.success) {
-    return { ttl: null, proxied: null };
+    return {
+      ok: false,
+      errorResponse: jsonResponse(
+        { ok: false, error_code: "INVALID_API_TOKEN", error: data?.errors?.[0]?.message || "Failed to list DNS records." },
+        400
+      ),
+    };
   }
-  const rec = Array.isArray(data.result) && data.result.length > 0 ? data.result[0] : null;
+  const results = Array.isArray(data.result) ? data.result : [];
+  if (results.length > 1) {
+    return {
+      ok: false,
+      errorResponse: jsonResponse(
+        { ok: false, error_code: "AMBIGUOUS_RECORD", error: `Multiple A records found for hostname "${cleanHost}"` },
+        400
+      ),
+    };
+  }
+  return { ok: true, record: results.length === 1 ? results[0] : null };
+}
+
+async function getAuthoritativeRecordMeta(apiToken, zoneId, hostname) {
+  const cleanHost = normalizeHostname(hostname);
+  const headers = {
+    Authorization: `Bearer ${apiToken}`,
+    "Content-Type": "application/json",
+  };
+  const listUrl = `https://api.cloudflare.com/client/v4/zones/${encodeURIComponent(zoneId)}/dns_records?type=A&name=${encodeURIComponent(cleanHost)}`;
+  const resp = await fetch(listUrl, { headers });
+  const data = await resp.json();
+  if (!resp.ok || !data?.success) {
+    return { ok: true, ttl: null, proxied: null };
+  }
+  const results = Array.isArray(data.result) ? data.result : [];
+  if (results.length > 1) {
+    return {
+      ok: false,
+      errorResponse: jsonResponse(
+        { ok: false, error_code: "AMBIGUOUS_RECORD", error: `Multiple A records found for hostname "${cleanHost}"` },
+        400
+      ),
+    };
+  }
+  const rec = results.length === 1 ? results[0] : null;
   if (!rec) {
-    return { ttl: null, proxied: false };
+    return { ok: true, ttl: null, proxied: false };
   }
   const proxied = Boolean(rec.proxied);
   const actualTtl = proxied ? 1 : Number(rec.ttl);
   return {
+    ok: true,
     ttl: Number.isFinite(actualTtl) && actualTtl > 0 ? actualTtl : null,
     proxied,
   };
@@ -396,41 +459,45 @@ function normalizeStaticRecordTtl(recordTtl, requestedTtl, proxied) {
   return requestedTtl;
 }
 
+// Item 1 & Item 4: Never create records in updateCloudflareRecord(); require existing record & single match
 async function updateCloudflareRecord(apiToken, zoneId, hostname, targetIp, ttl) {
+  const cleanHost = normalizeHostname(hostname);
   const headers = {
     Authorization: `Bearer ${apiToken}`,
     "Content-Type": "application/json",
   };
 
-  const listUrl = `https://api.cloudflare.com/client/v4/zones/${encodeURIComponent(zoneId)}/dns_records?type=A&name=${encodeURIComponent(hostname)}`;
-  const listResp = await fetch(listUrl, { headers });
-  const listData = await listResp.json();
-  if (!listResp.ok || !listData?.success) {
+  const lookup = await listExactARecords(apiToken, zoneId, cleanHost);
+  if (!lookup.ok) {
+    return lookup.errorResponse;
+  }
+
+  const existing = lookup.record;
+  if (!existing) {
     return jsonResponse(
-      { ok: false, error_code: "INVALID_API_TOKEN", error: listData?.errors?.[0]?.message || "Failed to list DNS records." },
-      400
+      {
+        ok: false,
+        error_code: "INVALID_HOSTNAME",
+        error: `Hostname "${cleanHost}" is not managed by this DDNS worker`,
+      },
+      404
     );
   }
 
-  const existing = Array.isArray(listData.result) && listData.result.length > 0 ? listData.result[0] : null;
   const previousIp = existing?.content || null;
   const proxied = typeof existing?.proxied === "boolean" ? existing.proxied : false;
   const effectiveTtl = proxied ? 1 : ttl;
 
   const body = JSON.stringify({
     type: "A",
-    name: hostname,
+    name: cleanHost,
     content: targetIp,
     ttl: effectiveTtl,
     proxied,
   });
 
-  const targetUrl = existing
-    ? `https://api.cloudflare.com/client/v4/zones/${encodeURIComponent(zoneId)}/dns_records/${encodeURIComponent(existing.id)}`
-    : `https://api.cloudflare.com/client/v4/zones/${encodeURIComponent(zoneId)}/dns_records`;
-  const method = existing ? "PUT" : "POST";
-
-  const saveResp = await fetch(targetUrl, { method, headers, body });
+  const targetUrl = `https://api.cloudflare.com/client/v4/zones/${encodeURIComponent(zoneId)}/dns_records/${encodeURIComponent(existing.id)}`;
+  const saveResp = await fetch(targetUrl, { method: "PUT", headers, body });
   const saveData = await saveResp.json();
   if (!saveResp.ok || !saveData?.success) {
     return jsonResponse(
@@ -445,10 +512,68 @@ async function updateCloudflareRecord(apiToken, zoneId, hostname, targetIp, ttl)
   return jsonResponse({
     ok: true,
     updated: true,
-    hostname,
+    hostname: cleanHost,
     record_type: "A",
     previous_ip: previousIp,
     ip: saveData.result?.content || targetIp,
+    ttl: reportedTtl,
+    proxied: savedProxied,
+    proxy_status: savedProxied ? "Proxied" : "DNS Only",
+  });
+}
+
+// Item 2 & Item 4: Create a new A record only when it does not already exist
+async function createCloudflareRecord(apiToken, zoneId, hostname, targetIp, ttl) {
+  const cleanHost = normalizeHostname(hostname);
+  const headers = {
+    Authorization: `Bearer ${apiToken}`,
+    "Content-Type": "application/json",
+  };
+
+  const lookup = await listExactARecords(apiToken, zoneId, cleanHost);
+  if (!lookup.ok) {
+    return lookup.errorResponse;
+  }
+
+  if (lookup.record) {
+    return jsonResponse(
+      {
+        ok: false,
+        error_code: "HOSTNAME_EXISTS",
+        error: `Hostname "${cleanHost}" already exists`,
+      },
+      409
+    );
+  }
+
+  const effectiveTtl = ttl;
+  const body = JSON.stringify({
+    type: "A",
+    name: cleanHost,
+    content: targetIp,
+    ttl: effectiveTtl,
+    proxied: false,
+  });
+
+  const createUrl = `https://api.cloudflare.com/client/v4/zones/${encodeURIComponent(zoneId)}/dns_records`;
+  const createResp = await fetch(createUrl, { method: "POST", headers, body });
+  const createData = await createResp.json();
+  if (!createResp.ok || !createData?.success) {
+    return jsonResponse(
+      { ok: false, error_code: "CF_CREATE_FAILED", error: createData?.errors?.[0]?.message || "Failed to create DNS record." },
+      400
+    );
+  }
+
+  const savedProxied = Boolean(createData.result?.proxied);
+  const reportedTtl = normalizeStaticRecordTtl(createData.result?.ttl, effectiveTtl, savedProxied);
+  const createdIp = createData.result?.content || targetIp;
+
+  return jsonResponse({
+    ok: true,
+    created: true,
+    hostname: cleanHost,
+    ip: createdIp,
     ttl: reportedTtl,
     proxied: savedProxied,
     proxy_status: savedProxied ? "Proxied" : "DNS Only",
@@ -484,14 +609,14 @@ export default {
     }
 
     if (request.method !== "POST") {
-      return jsonResponse({ ok: false, error: "Method not allowed" }, 405);
+      return jsonResponse({ ok: false, error_code: "METHOD_NOT_ALLOWED", error: "Method not allowed" }, 405);
     }
 
     let payload = {};
     try {
       payload = await request.json();
     } catch (_) {
-      return jsonResponse({ ok: false, error: "Invalid JSON body" }, 400);
+      return jsonResponse({ ok: false, error_code: "INVALID_JSON", error: "Invalid JSON body" }, 400);
     }
 
     // Web GUI auth & encrypted KV persistence endpoints
@@ -503,7 +628,12 @@ export default {
         return jsonResponse({ ok: false, error: "KV namespace DDNS_KV is not bound" }, 500);
       }
 
-      const kvEncKey = getKvEncKey(env);
+      let kvEncKey = "";
+      try {
+        kvEncKey = getKvEncKey(env);
+      } catch (err) {
+        return jsonResponse({ ok: false, error: err?.message || "Invalid KV_ENC_KEY." }, 500);
+      }
 
       if (url.pathname === "/api/login") {
         try {
@@ -635,28 +765,67 @@ export default {
       : "";
 
     if (!providedSecret || providedSecret !== reqCheck.ddnsSecret) {
+      // Item 5: Rate limit failed secret attempts and log client IP, timestamp, and pathname
+      const clientIp = request.headers.get("CF-Connecting-IP") || "unknown";
+      console.log(
+        JSON.stringify({
+          event: "WRONG_DDNS_SECRET",
+          ip: clientIp,
+          timestamp: new Date().toISOString(),
+          pathname: url.pathname,
+        })
+      );
+      if (env?.DDNS_RATE_LIMITER && typeof env.DDNS_RATE_LIMITER.limit === "function") {
+        const rateResult = await env.DDNS_RATE_LIMITER.limit({ key: clientIp });
+        if (rateResult && rateResult.success === false) {
+          return jsonResponse(
+            {
+              ok: false,
+              error_code: "RATE_LIMITED",
+              error: "Too many failed attempts. Try again later.",
+            },
+            429
+          );
+        }
+      }
       return jsonResponse(
         { ok: false, error_code: "WRONG_DDNS_SECRET", error: "Invalid DDNS secret" },
         401
       );
     }
 
+    // Item 2 & Item 3: Normalize hostname and support "create" action
     const action = String(payload?.action || "update").trim();
-    const hostname = String(payload?.hostname || "").trim().toLowerCase();
+    const hostname = normalizeHostname(payload?.hostname);
     const customIp = String(payload?.ip || "").trim();
     const ttl = Number(payload?.ttl ?? 1);
 
     if (!hostname) {
-      return jsonResponse({ ok: false, error: "Hostname is required" }, 400);
+      return jsonResponse({ ok: false, error_code: "MISSING_HOSTNAME", error: "Hostname is required" }, 400);
     }
     if (!TTL_ALLOWED.has(ttl)) {
-      return jsonResponse({ ok: false, error: "Invalid TTL value" }, 400);
+      return jsonResponse({ ok: false, error_code: "INVALID_TTL", error: "Invalid TTL value" }, 400);
     }
 
     try {
       const externalIp = await detectExternalIpv4(request);
+
+      if (action === "create") {
+        let targetIp = externalIp;
+        if (customIp) {
+          if (!isValidIpv4(customIp)) {
+            return jsonResponse({ ok: false, error_code: "INVALID_IP", error: "Invalid custom IPv4 address" }, 400);
+          }
+          targetIp = customIp;
+        }
+        return await createCloudflareRecord(reqCheck.apiToken, reqCheck.zoneId, hostname, targetIp, ttl);
+      }
+
       const dnsInfo = await getDnsInfo(hostname);
       const recordMeta = await getAuthoritativeRecordMeta(reqCheck.apiToken, reqCheck.zoneId, hostname);
+      if (!recordMeta.ok) {
+        return recordMeta.errorResponse;
+      }
       const proxiedFlag = typeof recordMeta.proxied === "boolean" ? recordMeta.proxied : null;
       const proxyStatus =
         proxiedFlag === true
@@ -687,7 +856,7 @@ export default {
       let targetIp = externalIp;
       if (customIp) {
         if (!isValidIpv4(customIp)) {
-          return jsonResponse({ ok: false, error: "Invalid custom IPv4 address" }, 400);
+          return jsonResponse({ ok: false, error_code: "INVALID_IP", error: "Invalid custom IPv4 address" }, 400);
         }
         targetIp = customIp;
       }
@@ -708,7 +877,7 @@ export default {
 
       return await updateCloudflareRecord(reqCheck.apiToken, reqCheck.zoneId, hostname, targetIp, ttl);
     } catch (err) {
-      return jsonResponse({ ok: false, error: err?.message || "Unexpected error" }, 500);
+      return jsonResponse({ ok: false, error_code: "INTERNAL_ERROR", error: err?.message || "Unexpected error" }, 500);
     }
   },
 };

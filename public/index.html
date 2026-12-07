@@ -258,6 +258,10 @@
   </div>
 
   <script>
+    // Fixes items 2 and 8:
+    // - Item 2: Added "Create Hostname" button wired to action "create".
+    // - Item 8: Parse JSON on non-2xx DDNS responses and display error / error_code / fallback.
+
     const SESSION_KEY = "ddns_standalone_session_token_v1";
     const BASE_URL_KEY = "ddns_standalone_worker_base_v1";
     const THEME_KEY = "ddns_standalone_theme_v1";
@@ -543,7 +547,12 @@
         });
 
         const data = await res.json().catch(() => ({}));
-        if (!res.ok || data.ok === false) throw new Error(data.error || `HTTP ${res.status}`);
+        if (!res.ok || data.ok === false) {
+          const msg = (typeof data?.error === "string" && data.error.trim())
+            || (typeof data?.error_code === "string" && data.error_code.trim())
+            || `Request failed (HTTP ${res.status})`;
+          throw new Error(msg);
+        }
 
         if (!slot.ip.trim() && data.ip) {
           slot.ip = data.ip;
@@ -564,6 +573,17 @@
             `Current External IP : ${data.external_ip || "-"}\n` +
             `Record TTL          : ${ttlDisplay}\n` +
             `Result              : ${data.match ? "Match" : "Mismatch"} (no update)`
+          );
+        } else if (action === "create") {
+          startCheckCountdown(idx);
+          setStatusText(
+            idx,
+            `[${nowStamp()}] Create Hostname (${hostname})\n` +
+            `Record Type            : A\n` +
+            `Proxy Status           : ${proxyDisplay}\n` +
+            `Created IP             : ${data.ip || "-"}\n` +
+            `Record TTL             : ${ttlDisplay}\n` +
+            `Status                 : Created on Cloudflare`
           );
         } else {
           const modeLabel = action === "force_update" ? "Force Update" : "IP Update";
@@ -657,6 +677,7 @@
             <button class="btn-secondary act-btn" type="button" id="force-${idx}">Force Update</button>
             <button class="btn-secondary act-btn" type="button" id="chk-${idx}">Check</button>
           </div>
+          <button class="btn-secondary act-btn" type="button" id="crt-${idx}" style="margin-top:4px;width:100%;">Create Hostname</button>
           <div class="counter" id="counter-${idx}">Counter: Idle (no update yet)</div>
           <pre class="status-box" id="status-${idx}">[${nowStamp()}] Ready
 Record Type         : -
@@ -681,6 +702,7 @@ Record TTL          : -</pre>
         bind(`upd-${idx}`, "click", () => runAction(idx, "update"));
         bind(`force-${idx}`, "click", () => runAction(idx, "force_update"));
         bind(`chk-${idx}`, "click", () => runAction(idx, "check"));
+        bind(`crt-${idx}`, "click", () => runAction(idx, "create"));
       });
     }
 
