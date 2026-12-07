@@ -8,7 +8,7 @@ preview_urls = false
 
 [vars]
 WEB_GUI = "true"
-# Set secret via: npx wrangler secret put KV_ENC_KEY
+# To encrypt your login credentials in KV Namespace at least 32-character random string Set secret via: npx wrangler secret put KV_ENC_KEY
 
 [assets]
 directory = "./public"

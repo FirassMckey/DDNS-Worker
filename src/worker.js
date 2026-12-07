@@ -1,12 +1,3 @@
-// Fixes items 1, 2, 3, 4, 5, 6, 7:
-// - Item 1: updateCloudflareRecord() never creates records; returns 404 INVALID_HOSTNAME if not found.
-// - Item 2: Added "create" action (409 HOSTNAME_EXISTS if already exists, POST to create, returns created response).
-// - Item 3: normalizeHostname() strips whitespace, lowercases, and strips trailing dot everywhere.
-// - Item 4: Exact single-match enforcement on A record lookups (0 -> not found, >1 -> 400 AMBIGUOUS_RECORD).
-// - Item 5: Rate limit failed DDNS secret attempts via env.DDNS_RATE_LIMITER, log IP/timestamp/pathname, return 429 RATE_LIMITED.
-// - Item 6: getKvEncKey() throws if present and shorter than 32 characters.
-// - Item 7: Standardized DDNS endpoint error responses to { ok: false, error_code, error }.
-
 const TTL_OPTIONS = [
   ["Auto", 1],
   ["1 min", 60],
@@ -40,7 +31,6 @@ function getKv(env) {
   return env?.DDNS_KV || null;
 }
 
-// Item 6: Minimum length check for KV_ENC_KEY
 function getKvEncKey(env) {
   const key = typeof env?.KV_ENC_KEY === "string" ? env.KV_ENC_KEY.trim() : "";
   if (key && key.length < 32) {
@@ -49,7 +39,6 @@ function getKvEncKey(env) {
   return key;
 }
 
-// Item 3: Normalize hostname fully before any lookup or API call
 function normalizeHostname(raw) {
   return String(raw || "").trim().toLowerCase().replace(/\.$/, "");
 }
@@ -97,6 +86,15 @@ function validateStrongPassword(pw) {
   }
   if (!/[^A-Za-z0-9]/.test(pw)) {
     return "Password must contain at least one symbol.";
+  }
+  return null;
+}
+
+function validateUsername(u) {
+  if (typeof u !== "string") return "Username is required.";
+  const cleaned = u.trim();
+  if (cleaned.length < 3 || cleaned.length > 64) {
+    return "Username must be between 3 and 64 characters.";
   }
   return null;
 }
@@ -313,6 +311,28 @@ function jsonResponse(payload, status = 200) {
   });
 }
 
+async function applyFailedAuthRateLimit(request, env, pathname, eventName) {
+  const clientIp = request.headers.get("CF-Connecting-IP") || "unknown";
+  console.log(
+    JSON.stringify({
+      event: eventName,
+      ip: clientIp,
+      timestamp: new Date().toISOString(),
+      pathname,
+    })
+  );
+  if (env?.DDNS_RATE_LIMITER && typeof env.DDNS_RATE_LIMITER.limit === "function") {
+    const rateResult = await env.DDNS_RATE_LIMITER.limit({ key: clientIp });
+    if (rateResult && rateResult.success === false) {
+      return {
+        limited: true,
+        error: "Too many failed attempts. Try again later.",
+      };
+    }
+  }
+  return { limited: false };
+}
+
 async function loadPublicIndexHtml(request, env) {
   if (!env?.ASSETS || typeof env.ASSETS.fetch !== "function") {
     return new Response("ASSETS binding not configured", { status: 500 });
@@ -384,7 +404,6 @@ async function getDnsInfo(hostname) {
   return { ipv4, hasAaaa, recordType };
 }
 
-// Item 3 & Item 4: Normalize hostname and require exact single match
 async function listExactARecords(apiToken, zoneId, hostname) {
   const cleanHost = normalizeHostname(hostname);
   const headers = {
@@ -426,7 +445,7 @@ async function getAuthoritativeRecordMeta(apiToken, zoneId, hostname) {
   const resp = await fetch(listUrl, { headers });
   const data = await resp.json();
   if (!resp.ok || !data?.success) {
-    return { ok: true, ttl: null, proxied: null };
+    return { ok: true, found: false, ttl: null, proxied: null };
   }
   const results = Array.isArray(data.result) ? data.result : [];
   if (results.length > 1) {
@@ -440,12 +459,13 @@ async function getAuthoritativeRecordMeta(apiToken, zoneId, hostname) {
   }
   const rec = results.length === 1 ? results[0] : null;
   if (!rec) {
-    return { ok: true, ttl: null, proxied: false };
+    return { ok: true, found: false, ttl: null, proxied: false };
   }
   const proxied = Boolean(rec.proxied);
   const actualTtl = proxied ? 1 : Number(rec.ttl);
   return {
     ok: true,
+    found: true,
     ttl: Number.isFinite(actualTtl) && actualTtl > 0 ? actualTtl : null,
     proxied,
   };
@@ -459,7 +479,6 @@ function normalizeStaticRecordTtl(recordTtl, requestedTtl, proxied) {
   return requestedTtl;
 }
 
-// Item 1 & Item 4: Never create records in updateCloudflareRecord(); require existing record & single match
 async function updateCloudflareRecord(apiToken, zoneId, hostname, targetIp, ttl) {
   const cleanHost = normalizeHostname(hostname);
   const headers = {
@@ -478,7 +497,7 @@ async function updateCloudflareRecord(apiToken, zoneId, hostname, targetIp, ttl)
       {
         ok: false,
         error_code: "INVALID_HOSTNAME",
-        error: `Hostname "${cleanHost}" is not managed by this DDNS worker`,
+        error: `Hostname "${cleanHost}" is not available or it is not managed by this DDNS worker`,
       },
       404
     );
@@ -522,7 +541,6 @@ async function updateCloudflareRecord(apiToken, zoneId, hostname, targetIp, ttl)
   });
 }
 
-// Item 2 & Item 4: Create a new A record only when it does not already exist
 async function createCloudflareRecord(apiToken, zoneId, hostname, targetIp, ttl) {
   const cleanHost = normalizeHostname(hostname);
   const headers = {
@@ -643,6 +661,10 @@ export default {
           const candidateHash = await sha256Hex(`${authRec.salt}:${password}`);
 
           if (username !== authRec.username || candidateHash !== authRec.passwordHash) {
+            const rl = await applyFailedAuthRateLimit(request, env, url.pathname, "WRONG_GUI_CREDENTIALS");
+            if (rl.limited) {
+              return jsonResponse({ ok: false, error_code: "RATE_LIMITED", error: rl.error }, 429);
+            }
             return jsonResponse({ ok: false, error: "Invalid username or password." }, 401);
           }
 
@@ -675,27 +697,50 @@ export default {
         return jsonResponse({ ok: false, error: "Unauthorized" }, 401);
       }
 
-      if (url.pathname === "/api/change-password") {
+      if (url.pathname === "/api/change-password" || url.pathname === "/api/settings/credentials") {
         try {
-          const newPassword = String(payload?.newPassword || "");
-          const errMsg = validateStrongPassword(newPassword);
-          if (errMsg) {
-            return jsonResponse({ ok: false, error: errMsg }, 400);
+          const nextUsername =
+            payload?.username !== undefined && String(payload.username).trim() !== ""
+              ? String(payload.username).trim()
+              : authRec.username;
+          const userErr = validateUsername(nextUsername);
+          if (userErr) {
+            return jsonResponse({ ok: false, error: userErr }, 400);
           }
-          const newSalt = randomHex(16);
-          const newHash = await sha256Hex(`${newSalt}:${newPassword}`);
+
+          const newPassword = String(payload?.newPassword || "");
+          let nextSalt = authRec.salt;
+          let nextHash = authRec.passwordHash;
+
+          if (newPassword) {
+            const errMsg = validateStrongPassword(newPassword);
+            if (errMsg) {
+              return jsonResponse({ ok: false, error: errMsg }, 400);
+            }
+            nextSalt = randomHex(16);
+            nextHash = await sha256Hex(`${nextSalt}:${newPassword}`);
+          } else if (authRec.mustChangePassword) {
+            return jsonResponse({ ok: false, error: "Password must be set on first login." }, 400);
+          }
+
           const updatedAuth = {
             ...authRec,
-            salt: newSalt,
-            passwordHash: newHash,
+            username: nextUsername,
+            salt: nextSalt,
+            passwordHash: nextHash,
             mustChangePassword: false,
             updatedAt: new Date().toISOString(),
           };
           await kvPutJson(kv, KV_AUTH_KEY, updatedAuth, kvEncKey);
           const freshSess = await createSession(kv, updatedAuth.username, kvEncKey, updatedAuth);
-          return jsonResponse({ ok: true, mustChangePassword: false, token: freshSess.token });
+          return jsonResponse({
+            ok: true,
+            username: updatedAuth.username,
+            mustChangePassword: false,
+            token: freshSess.token,
+          });
         } catch (err) {
-          return jsonResponse({ ok: false, error: err?.message || "Failed to update password." }, 500);
+          return jsonResponse({ ok: false, error: err?.message || "Failed to update credentials." }, 500);
         }
       }
 
@@ -765,28 +810,16 @@ export default {
       : "";
 
     if (!providedSecret || providedSecret !== reqCheck.ddnsSecret) {
-      // Item 5: Rate limit failed secret attempts and log client IP, timestamp, and pathname
-      const clientIp = request.headers.get("CF-Connecting-IP") || "unknown";
-      console.log(
-        JSON.stringify({
-          event: "WRONG_DDNS_SECRET",
-          ip: clientIp,
-          timestamp: new Date().toISOString(),
-          pathname: url.pathname,
-        })
-      );
-      if (env?.DDNS_RATE_LIMITER && typeof env.DDNS_RATE_LIMITER.limit === "function") {
-        const rateResult = await env.DDNS_RATE_LIMITER.limit({ key: clientIp });
-        if (rateResult && rateResult.success === false) {
-          return jsonResponse(
-            {
-              ok: false,
-              error_code: "RATE_LIMITED",
-              error: "Too many failed attempts. Try again later.",
-            },
-            429
-          );
-        }
+      const rl = await applyFailedAuthRateLimit(request, env, url.pathname, "WRONG_DDNS_SECRET");
+      if (rl.limited) {
+        return jsonResponse(
+          {
+            ok: false,
+            error_code: "RATE_LIMITED",
+            error: rl.error,
+          },
+          429
+        );
       }
       return jsonResponse(
         { ok: false, error_code: "WRONG_DDNS_SECRET", error: "Invalid DDNS secret" },
@@ -794,7 +827,6 @@ export default {
       );
     }
 
-    // Item 2 & Item 3: Normalize hostname and support "create" action
     const action = String(payload?.action || "update").trim();
     const hostname = normalizeHostname(payload?.hostname);
     const customIp = String(payload?.ip || "").trim();
@@ -826,6 +858,20 @@ export default {
       if (!recordMeta.ok) {
         return recordMeta.errorResponse;
       }
+
+      if (action === "check") {
+        if (!recordMeta.found && !dnsInfo.ipv4) {
+          return jsonResponse(
+            {
+              ok: false,
+              error_code: "HOSTNAME_NOT_FOUND",
+              error: `Hostname "${hostname}" not found`,
+            },
+            404
+          );
+        }
+      }
+
       const proxiedFlag = typeof recordMeta.proxied === "boolean" ? recordMeta.proxied : null;
       const proxyStatus =
         proxiedFlag === true

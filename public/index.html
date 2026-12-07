@@ -190,6 +190,29 @@
     }
     .switch input:checked + .slider { background: var(--accent); }
     .switch input:checked + .slider::before { transform: translateX(18px); }
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.55);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 14px;
+      z-index: 50;
+    }
+    .modal-card {
+      width: 100%;
+      max-width: 420px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .modal-card h3 { margin: 0; font-size: 16px; }
+    .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
   </style>
 </head>
 <body>
@@ -213,15 +236,20 @@
   </div>
 
   <div id="changePassView" class="auth-box hidden">
-    <h2>Change Default Password</h2>
-    <p class="muted" style="margin:0;">You must set a new password before accessing the DDNS control panel.</p>
+    <h2>Change Default Credentials</h2>
+    <p class="muted" style="margin:0;">You must set a new password (and optionally a new username) before accessing the DDNS control panel.</p>
     <ul class="rules-list">
+      <li>Username: 3–64 characters</li>
       <li>Minimum 8 characters</li>
       <li>At least 1 capital (uppercase) letter (A–Z)</li>
       <li>At least 1 small (lowercase) letter (a–z)</li>
       <li>At least 1 number (0–9)</li>
       <li>At least 1 symbol (e.g. !@#$%^&*)</li>
     </ul>
+    <div>
+      <label for="firstNewUser">Username</label>
+      <input type="text" id="firstNewUser" autocomplete="username" />
+    </div>
     <div>
       <label for="newPass1">New Password</label>
       <input type="password" id="newPass1" autocomplete="new-password" />
@@ -231,7 +259,7 @@
       <input type="password" id="newPass2" autocomplete="new-password" />
     </div>
     <div class="error-text" id="changePassError"></div>
-    <button class="btn-primary" id="changePassBtn" type="button">Update Password & Continue</button>
+    <button class="btn-primary" id="changePassBtn" type="button">Update Credentials & Continue</button>
   </div>
 
   <div id="appView" class="hidden">
@@ -251,17 +279,39 @@
           </span>
         </label>
         <span class="muted" id="userBadge"></span>
+        <button class="btn-secondary" id="settingsBtn" type="button">Settings</button>
         <button class="btn-secondary" id="logoutBtn" type="button">Logout</button>
       </div>
     </div>
     <div class="grid" id="cardsGrid"></div>
   </div>
 
-  <script>
-    // Fixes items 2 and 8:
-    // - Item 2: Added "Create Hostname" button wired to action "create".
-    // - Item 8: Parse JSON on non-2xx DDNS responses and display error / error_code / fallback.
+  <div id="settingsModal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <h3>Account Settings</h3>
+      <p class="muted" style="margin:0;">Update your Web GUI username and/or password.</p>
+      <div>
+        <label for="settingsUsername">Username</label>
+        <input type="text" id="settingsUsername" autocomplete="username" />
+      </div>
+      <div>
+        <label for="settingsPass1">New Password (leave blank to keep current)</label>
+        <input type="password" id="settingsPass1" autocomplete="new-password" />
+      </div>
+      <div>
+        <label for="settingsPass2">Confirm New Password</label>
+        <input type="password" id="settingsPass2" autocomplete="new-password" />
+      </div>
+      <div class="error-text" id="settingsError"></div>
+      <div class="ok-text" id="settingsOk"></div>
+      <div class="modal-actions">
+        <button class="btn-secondary" id="closeSettingsBtn" type="button">Close</button>
+        <button class="btn-primary" id="saveSettingsBtn" type="button">Save Credentials</button>
+      </div>
+    </div>
+  </div>
 
+  <script>
     const SESSION_KEY = "ddns_standalone_session_token_v1";
     const BASE_URL_KEY = "ddns_standalone_worker_base_v1";
     const THEME_KEY = "ddns_standalone_theme_v1";
@@ -273,6 +323,7 @@
     ];
 
     let sessionToken = sessionStorage.getItem(SESSION_KEY) || "";
+    let currentUsername = "Admin";
     let slots = [];
     const checkTimers = new Map();
 
@@ -355,6 +406,14 @@
         .replace(/>/g, "&gt;");
     }
 
+    function validateUsernameClient(u) {
+      const cleaned = String(u || "").trim();
+      if (cleaned.length < 3 || cleaned.length > 64) {
+        return "Username must be between 3 and 64 characters.";
+      }
+      return null;
+    }
+
     function validatePasswordClient(pw) {
       if (typeof pw !== "string" || pw.length < 8) return "Password must be at least 8 characters.";
       if (!/[A-Z]/.test(pw)) return "Password must contain at least one capital letter.";
@@ -387,6 +446,14 @@
       document.getElementById("loginView").classList.toggle("hidden", view !== "login");
       document.getElementById("changePassView").classList.toggle("hidden", view !== "changePass");
       document.getElementById("appView").classList.toggle("hidden", view !== "app");
+      if (view !== "app") {
+        document.getElementById("settingsModal").classList.add("hidden");
+      }
+    }
+
+    function setLoggedInUser(username) {
+      currentUsername = username || "Admin";
+      document.getElementById("userBadge").textContent = "User: " + currentUsername;
     }
 
     async function handleLogin() {
@@ -403,9 +470,10 @@
 
       sessionToken = data.token;
       sessionStorage.setItem(SESSION_KEY, sessionToken);
-      document.getElementById("userBadge").textContent = "User: " + data.username;
+      setLoggedInUser(data.username);
 
       if (data.mustChangePassword) {
+        document.getElementById("firstNewUser").value = data.username || "Admin";
         showView("changePass");
       } else {
         showView("app");
@@ -416,16 +484,19 @@
     async function handleChangePassword() {
       const errEl = document.getElementById("changePassError");
       errEl.textContent = "";
+      const nextUser = document.getElementById("firstNewUser").value.trim();
       const p1 = document.getElementById("newPass1").value;
       const p2 = document.getElementById("newPass2").value;
 
+      const userErr = validateUsernameClient(nextUser);
+      if (userErr) { errEl.textContent = userErr; return; }
       const ruleErr = validatePasswordClient(p1);
       if (ruleErr) { errEl.textContent = ruleErr; return; }
       if (p1 !== p2) { errEl.textContent = "Passwords do not match."; return; }
 
-      const { ok, data } = await apiPost("/api/change-password", { newPassword: p1 }, true);
+      const { ok, data } = await apiPost("/api/change-password", { username: nextUser, newPassword: p1 }, true);
       if (!ok) {
-        errEl.textContent = data.error || "Failed to update password.";
+        errEl.textContent = data.error || "Failed to update credentials.";
         return;
       }
 
@@ -433,11 +504,58 @@
         sessionToken = data.token;
         sessionStorage.setItem(SESSION_KEY, sessionToken);
       }
+      setLoggedInUser(data.username || nextUser);
 
       document.getElementById("newPass1").value = "";
       document.getElementById("newPass2").value = "";
       showView("app");
       await loadStateFromKv();
+    }
+
+    function openSettingsModal() {
+      document.getElementById("settingsUsername").value = currentUsername;
+      document.getElementById("settingsPass1").value = "";
+      document.getElementById("settingsPass2").value = "";
+      document.getElementById("settingsError").textContent = "";
+      document.getElementById("settingsOk").textContent = "";
+      document.getElementById("settingsModal").classList.remove("hidden");
+    }
+
+    async function handleSaveSettings() {
+      const errEl = document.getElementById("settingsError");
+      const okEl = document.getElementById("settingsOk");
+      errEl.textContent = "";
+      okEl.textContent = "";
+
+      const nextUser = document.getElementById("settingsUsername").value.trim();
+      const p1 = document.getElementById("settingsPass1").value;
+      const p2 = document.getElementById("settingsPass2").value;
+
+      const userErr = validateUsernameClient(nextUser);
+      if (userErr) { errEl.textContent = userErr; return; }
+
+      const body = { username: nextUser };
+      if (p1 || p2) {
+        const ruleErr = validatePasswordClient(p1);
+        if (ruleErr) { errEl.textContent = ruleErr; return; }
+        if (p1 !== p2) { errEl.textContent = "Passwords do not match."; return; }
+        body.newPassword = p1;
+      }
+
+      const { ok, data } = await apiPost("/api/settings/credentials", body, true);
+      if (!ok) {
+        errEl.textContent = data.error || "Failed to save settings.";
+        return;
+      }
+
+      if (data.token) {
+        sessionToken = data.token;
+        sessionStorage.setItem(SESSION_KEY, sessionToken);
+      }
+      setLoggedInUser(data.username || nextUser);
+      document.getElementById("settingsPass1").value = "";
+      document.getElementById("settingsPass2").value = "";
+      okEl.textContent = "Credentials updated.";
     }
 
     async function loadStateFromKv() {
@@ -447,7 +565,12 @@
         document.getElementById("saveStatus").textContent = "KV load error: " + (data.error || "");
         return;
       }
-      if (data.mustChangePassword) { showView("changePass"); return; }
+      setLoggedInUser(data.username || currentUsername);
+      if (data.mustChangePassword) {
+        document.getElementById("firstNewUser").value = data.username || "Admin";
+        showView("changePass");
+        return;
+      }
 
       const list = Array.isArray(data.slots) && data.slots.length > 0 ? data.slots : [];
       slots = list.length
@@ -723,6 +846,12 @@ Record TTL          : -</pre>
       if (e.key === "Enter") handleChangePassword();
     });
 
+    document.getElementById("settingsBtn").addEventListener("click", openSettingsModal);
+    document.getElementById("closeSettingsBtn").addEventListener("click", () => {
+      document.getElementById("settingsModal").classList.add("hidden");
+    });
+    document.getElementById("saveSettingsBtn").addEventListener("click", handleSaveSettings);
+
     document.getElementById("saveAllBtn").addEventListener("click", () => saveStateToKv(true));
     document.getElementById("addSlotBtn").addEventListener("click", () => {
       slots.push(emptySlot());
@@ -749,8 +878,9 @@ Record TTL          : -</pre>
       document.getElementById("loginView").classList.add("hidden");
       const { ok, data } = await apiPost("/api/state/get", {}, true);
       if (!ok) { showView("login"); return; }
-      document.getElementById("userBadge").textContent = "User: " + (data.username || "Admin");
+      setLoggedInUser(data.username || "Admin");
       if (data.mustChangePassword) {
+        document.getElementById("firstNewUser").value = data.username || "Admin";
         showView("changePass");
       } else {
         showView("app");

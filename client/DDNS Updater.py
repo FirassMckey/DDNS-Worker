@@ -1,9 +1,4 @@
 #!/usr/bin/env python3
-# Fixes items 2, 3, and 9:
-# - Item 2: Added "Create Hostname" button wired to action "create" and handled "create" response.
-# - Item 3: Normalize hostname (strip, lowercase, strip trailing dot) before sending.
-# - Item 9: Parse JSON on non-2xx responses, print error (or error_code or generic message).
-
 import configparser
 import ipaddress
 import json
