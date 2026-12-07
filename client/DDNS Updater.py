@@ -127,14 +127,21 @@ def format_record_ttl(ttl_seconds: int | float | str | None) -> str:
     return f"{secs}s"
 
 
-def format_proxy_status(proxied_flag: bool | None, external_ip: str | None, dns_ip: str | None) -> str:
+def resolve_proxy_status(result: dict, external_ip: str | None = None, dns_ip: str | None = None) -> str:
+    proxied_flag = result.get("proxied")
     if isinstance(proxied_flag, bool):
         return "Proxied" if proxied_flag else "DNS Only"
+    raw_status = str(result.get("proxy_status") or "").strip()
+    if raw_status:
+        lowered = raw_status.lower()
+        if lowered in ("proxied", "true"):
+            return "Proxied"
+        if lowered in ("dns only", "dns_only", "false"):
+            return "DNS Only"
+        return raw_status
     if dns_ip and external_ip and dns_ip == external_ip:
         return "DNS Only"
-    if dns_ip:
-        return "Proxied / Unknown"
-    return "Unknown"
+    return "-"
 
 
 def normalize_worker_url(worker_input: str) -> str:
@@ -739,7 +746,7 @@ class HorizontalDdnsGuiApp:
                     external_ip = str(result.get("external_ip") or "").strip()
                     configured_ip = str(result.get("configured_ip") or "").strip() or "None"
                     record_type = str(result.get("record_type") or "-")
-                    proxy_status = str(result.get("proxy_status") or "-")
+                    proxy_status = resolve_proxy_status(result, external_ip, configured_ip)
                     ttl_display = format_record_ttl(result.get("ttl"))
                     is_match = bool(result.get("match"))
 
@@ -769,11 +776,7 @@ class HorizontalDdnsGuiApp:
                 did_update = bool(result.get("updated"))
                 ttl_display = format_record_ttl(result.get("ttl"))
                 returned_type = str(result.get("record_type") or result.get("type") or "A")
-                returned_proxied = result.get("proxied") if isinstance(result.get("proxied"), bool) else None
-                displayed_proxy = str(
-                    result.get("proxy_status")
-                    or format_proxy_status(returned_proxied, desired_ip, updated_ip)
-                )
+                displayed_proxy = resolve_proxy_status(result, desired_ip, updated_ip)
 
                 if action_mode == "force_update" or did_update:
                     start_counter = True

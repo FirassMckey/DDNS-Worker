@@ -623,10 +623,11 @@ export default {
       const externalIp = await detectExternalIpv4(request);
       const dnsInfo = await getDnsInfo(hostname);
       const recordMeta = await getAuthoritativeRecordMeta(reqCheck.apiToken, reqCheck.zoneId, hostname);
+      const proxiedFlag = typeof recordMeta.proxied === "boolean" ? recordMeta.proxied : null;
       const proxyStatus =
-        recordMeta.proxied === true
+        proxiedFlag === true
           ? "Proxied"
-          : recordMeta.proxied === false
+          : proxiedFlag === false
             ? "DNS Only"
             : dnsInfo.ipv4 && dnsInfo.ipv4 === externalIp
               ? "DNS Only"
@@ -640,6 +641,7 @@ export default {
           ok: true,
           hostname,
           record_type: dnsInfo.recordType,
+          proxied: proxiedFlag,
           proxy_status: proxyStatus,
           configured_ip: dnsInfo.ipv4,
           external_ip: externalIp,
@@ -662,6 +664,7 @@ export default {
           updated: false,
           hostname,
           record_type: dnsInfo.recordType,
+          proxied: proxiedFlag,
           proxy_status: proxyStatus,
           previous_ip: dnsInfo.ipv4,
           ip: targetIp,

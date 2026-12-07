@@ -268,6 +268,7 @@
       ["5 hr", 18000], ["12 hr", 43200], ["1 day", 86400],
     ];
 
+    // sessionStorage is cleared when the browser/session closes; it persists across normal page reloads.
     let sessionToken = sessionStorage.getItem(SESSION_KEY) || "";
     let slots = [];
     const checkTimers = new Map();
@@ -329,6 +330,20 @@
       if (num === 1) return "Auto";
       const matched = TTL_CHOICES.find(([, s]) => s === Math.floor(num));
       return matched ? matched[0] : `${Math.floor(num)}s`;
+    }
+
+    function resolveProxyStatus(data) {
+      if (!data || typeof data !== "object") return "-";
+      if (typeof data.proxied === "boolean") {
+        return data.proxied ? "Proxied" : "DNS Only";
+      }
+      if (typeof data.proxy_status === "string" && data.proxy_status.trim()) {
+        const cleaned = data.proxy_status.trim().toLowerCase();
+        if (cleaned === "proxied" || cleaned === "true") return "Proxied";
+        if (cleaned === "dns only" || cleaned === "dns_only" || cleaned === "false") return "DNS Only";
+        return data.proxy_status.trim();
+      }
+      return "-";
     }
 
     function escapeAttr(str) {
@@ -535,13 +550,14 @@
         }
 
         const ttlDisplay = formatRecordTtl(data.ttl);
+        const proxyDisplay = resolveProxyStatus(data);
 
         if (action === "check") {
           setStatusText(
             idx,
             `[${nowStamp()}] Check Complete (${hostname})\n` +
             `Record Type         : ${data.record_type || "-"}\n` +
-            `Proxy Status        : ${data.proxy_status || "-"}\n` +
+            `Proxy Status        : ${proxyDisplay}\n` +
             `Configured DNS IP   : ${data.configured_ip || "None"}\n` +
             `Current External IP : ${data.external_ip || "-"}\n` +
             `Record TTL          : ${ttlDisplay}\n` +
@@ -554,7 +570,7 @@
             idx,
             `[${nowStamp()}] ${modeLabel} (${hostname})\n` +
             `Record Type            : ${data.record_type || "A"}\n` +
-            `Proxy Status           : ${data.proxy_status || "-"}\n` +
+            `Proxy Status           : ${proxyDisplay}\n` +
             `Previous Configured IP : ${data.previous_ip || "None"}\n` +
             `New updated IP is      : ${data.ip || "-"}\n` +
             `Record TTL             : ${ttlDisplay}\n` +
@@ -676,6 +692,12 @@ Record TTL          : -</pre>
       if (e.key === "Enter") handleLogin();
     });
     document.getElementById("changePassBtn").addEventListener("click", handleChangePassword);
+    document.getElementById("newPass1").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") handleChangePassword();
+    });
+    document.getElementById("newPass2").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") handleChangePassword();
+    });
 
     document.getElementById("saveAllBtn").addEventListener("click", () => saveStateToKv(true));
     document.getElementById("addSlotBtn").addEventListener("click", () => {
@@ -701,6 +723,8 @@ Record TTL          : -</pre>
 
     (async function init() {
       if (!sessionToken) { showView("login"); return; }
+      // Hide loginView immediately during session check so a simple refresh doesn't flash the login screen.
+      document.getElementById("loginView").classList.add("hidden");
       const { ok, data } = await apiPost("/api/state/get", {}, true);
       if (!ok) { showView("login"); return; }
       document.getElementById("userBadge").textContent = "User: " + (data.username || "Admin");
