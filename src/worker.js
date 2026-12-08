@@ -255,12 +255,15 @@ async function kvPutJson(kv, kvKey, valueObj, kvEncKey, options = undefined) {
 
 // ---------- Auth record ----------
 
+// Auth record read is TOTALLY non-throwing. If KV is unreadable for any reason
+// (missing/wrong KV_ENC_KEY, stale blob, decrypt error), we fall back to a
+// fresh Admin/Admin record so login is never blocked by a corrupt KV state.
 async function getOrInitAuthRecord(kv, kvEncKey) {
   let existing = null;
   try {
     existing = await kvGetJson(kv, KV_AUTH_KEY, kvEncKey);
   } catch (err) {
-    console.error("Auth record unreadable, re-initializing:", err?.message || err);
+    console.warn("Auth record unreadable, re-initializing Admin/Admin:", err?.message || err);
     existing = null;
   }
 
@@ -284,7 +287,11 @@ async function getOrInitAuthRecord(kv, kvEncKey) {
     mustChangePassword: true,
     updatedAt: new Date().toISOString(),
   };
-  await kvPutJson(kv, KV_AUTH_KEY, record, kvEncKey);
+  try {
+    await kvPutJson(kv, KV_AUTH_KEY, record, kvEncKey);
+  } catch (err) {
+    console.warn("Could not persist fresh auth record (continuing in-memory):", err?.message || err);
+  }
   return record;
 }
 
@@ -308,7 +315,11 @@ async function verifyPassword(kv, kvEncKey, authRec, password) {
       sessionEpoch: randomHex(16),
       updatedAt: new Date().toISOString(),
     };
-    await kvPutJson(kv, KV_AUTH_KEY, upgraded, kvEncKey);
+    try {
+      await kvPutJson(kv, KV_AUTH_KEY, upgraded, kvEncKey);
+    } catch (err) {
+      console.warn("Could not persist migrated auth record (continuing in-memory):", err?.message || err);
+    }
     return { ok: true, record: upgraded };
   }
 
