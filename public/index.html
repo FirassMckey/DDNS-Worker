@@ -244,7 +244,7 @@
       <li>At least 1 capital (uppercase) letter (A–Z)</li>
       <li>At least 1 small (lowercase) letter (a–z)</li>
       <li>At least 1 number (0–9)</li>
-      <li>At least 1 symbol (e.g. !@#$%^&*)</li>
+      <li>At least 1 symbol (e.g. !@#$%^&amp;*)</li>
     </ul>
     <div>
       <label for="firstNewUser">Username</label>
@@ -259,7 +259,7 @@
       <input type="password" id="newPass2" autocomplete="new-password" />
     </div>
     <div class="error-text" id="changePassError"></div>
-    <button class="btn-primary" id="changePassBtn" type="button">Update Credentials & Continue</button>
+    <button class="btn-primary" id="changePassBtn" type="button">Update Credentials &amp; Continue</button>
   </div>
 
   <div id="appView" class="hidden">
@@ -437,9 +437,22 @@
       if (res.status === 401 && useAuth) {
         sessionToken = "";
         sessionStorage.removeItem(SESSION_KEY);
+        clearSensitiveUi();
         showView("login");
       }
       return { status: res.status, ok: res.ok && data.ok !== false, data };
+    }
+
+    // Clears token-bearing UI so an expired/revoked session doesn't leave stale
+    // credentials visible. Does NOT touch the worker base URL (that's not secret).
+    function clearSensitiveUi() {
+      currentUsername = "Admin";
+      document.getElementById("userBadge").textContent = "";
+      document.getElementById("loginPass").value = "";
+      document.getElementById("newPass1").value = "";
+      document.getElementById("newPass2").value = "";
+      document.getElementById("settingsPass1").value = "";
+      document.getElementById("settingsPass2").value = "";
     }
 
     function showView(view) {
@@ -687,12 +700,20 @@
         const proxyDisplay = resolveProxyStatus(data);
 
         if (action === "check") {
+          // found_in_zone distinguishes "not managed by this Worker" from
+          // "hostname not resolving anywhere". The Worker now returns it.
+          let scopeNote = "";
+          if (data.found_in_zone === false && data.configured_ip) {
+            scopeNote = " (not managed by this Worker's zone)";
+          } else if (data.found_in_zone === false && !data.configured_ip) {
+            scopeNote = " (not found anywhere)";
+          }
           setStatusText(
             idx,
             `[${nowStamp()}] Check Complete (${hostname})\n` +
             `Record Type         : ${data.record_type || "-"}\n` +
             `Proxy Status        : ${proxyDisplay}\n` +
-            `Configured DNS IP   : ${data.configured_ip || "None"}\n` +
+            `Configured DNS IP   : ${data.configured_ip || "None"}${scopeNote}\n` +
             `Current External IP : ${data.external_ip || "-"}\n` +
             `Record TTL          : ${ttlDisplay}\n` +
             `Result              : ${data.match ? "Match" : "Mismatch"} (no update)`
@@ -857,20 +878,30 @@ Record TTL          : -</pre>
       slots.push(emptySlot());
       renderGrid();
     });
-    document.getElementById("logoutBtn").addEventListener("click", () => {
-      sessionToken = "";
-      sessionStorage.removeItem(SESSION_KEY);
-      clearAllTimers();
 
-      document.getElementById("loginUser").value = "";
-      document.getElementById("loginPass").value = "";
-      document.getElementById("loginError").textContent = "";
-      document.getElementById("newPass1").value = "";
-      document.getElementById("newPass2").value = "";
-      document.getElementById("changePassError").textContent = "";
-      document.getElementById("userBadge").textContent = "";
-
-      showView("login");
+    // Real logout: revoke the token server-side (bumps sessionEpoch) before
+    // clearing local state. If the network call fails we still clear locally
+    // so the user isn't stuck logged in on this device.
+    document.getElementById("logoutBtn").addEventListener("click", async () => {
+      const btn = document.getElementById("logoutBtn");
+      btn.disabled = true;
+      try {
+        if (sessionToken) {
+          await apiPost("/api/logout", {}, true);
+        }
+      } catch (_) {
+        // Ignore — local clear below is the important part.
+      } finally {
+        sessionToken = "";
+        sessionStorage.removeItem(SESSION_KEY);
+        clearAllTimers();
+        clearSensitiveUi();
+        document.getElementById("loginUser").value = "";
+        document.getElementById("loginError").textContent = "";
+        document.getElementById("changePassError").textContent = "";
+        showView("login");
+        btn.disabled = false;
+      }
     });
 
     (async function init() {

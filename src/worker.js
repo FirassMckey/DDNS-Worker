@@ -18,6 +18,12 @@ const KV_AUTH_KEY = "gui:auth:v1";
 const KV_STATE_KEY = "gui:state:v1";
 const SESSION_TTL_SECONDS = 60 * 60 * 24;
 
+const PBKDF2_ITERATIONS = 210000;
+const PBKDF2_HASH_BYTES = 32;
+
+const RATE_LIMIT_WINDOW_SECONDS = 60;
+const RATE_LIMIT_MAX_FAILURES = 10;
+
 function isWebGuiEnabled(env) {
   const val = env?.WEB_GUI;
   if (val === true) return true;
@@ -60,12 +66,13 @@ function assertRequiredSecrets(env, requireDdnsSecret = true) {
   return { ok: true, ddnsSecret, apiToken, zoneId };
 }
 
+// Reject leading zeros so "01.2.3.4" doesn't slip past and fail later in CF.
 function isValidIpv4(ip) {
   if (typeof ip !== "string") return false;
   const parts = ip.trim().split(".");
   if (parts.length !== 4) return false;
   return parts.every((p) => {
-    if (!/^\d{1,3}$/.test(p)) return false;
+    if (!/^(0|[1-9]\d{0,2})$/.test(p)) return false;
     const n = Number(p);
     return n >= 0 && n <= 255;
   });
@@ -133,6 +140,61 @@ function randomHex(bytes = 24) {
   crypto.getRandomValues(arr);
   return [...arr].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
+
+// Constant-time compare for equal-length byte arrays (returns false on length mismatch).
+// WebCrypto's crypto.subtle.timingSafeEqual is not available in all Workers runtimes,
+// so we do a length-checked XOR accumulator.
+function timingSafeEqualBytes(a, b) {
+  const ab = a instanceof Uint8Array ? a : new Uint8Array(a);
+  const bb = b instanceof Uint8Array ? b : new Uint8Array(b);
+  if (ab.length !== bb.length) return false;
+  let diff = 0;
+  for (let i = 0; i < ab.length; i += 1) diff |= ab[i] ^ bb[i];
+  return diff === 0;
+}
+
+function timingSafeEqualHex(aHex, bHex) {
+  try {
+    return timingSafeEqualBytes(base64ToBytes(hexToBase64(aHex)), base64ToBytes(hexToBase64(bHex)));
+  } catch (_) {
+    return false;
+  }
+}
+
+function hexToBase64(hex) {
+  const clean = String(hex || "");
+  if (clean.length % 2 !== 0) throw new Error("bad hex");
+  const bytes = new Uint8Array(clean.length / 2);
+  for (let i = 0; i < bytes.length; i += 1) {
+    bytes[i] = parseInt(clean.substr(i * 2, 2), 16);
+  }
+  return bytesToBase64(bytes);
+}
+
+// PBKDF2-SHA256 via WebCrypto. Returns hex.
+async function pbkdf2Hex(password, saltHex, iterations = PBKDF2_ITERATIONS) {
+  const enc = new TextEncoder();
+  const keyMaterial = await crypto.subtle.importKey(
+    "raw",
+    enc.encode(password),
+    "PBKDF2",
+    false,
+    ["deriveBits"]
+  );
+  const bits = await crypto.subtle.deriveBits(
+    {
+      name: "PBKDF2",
+      salt: new TextEncoder().encode(saltHex),
+      iterations,
+      hash: "SHA-256",
+    },
+    keyMaterial,
+    PBKDF2_HASH_BYTES * 8
+  );
+  return toHex(bits);
+}
+
+// ---------- KV encryption (unchanged design, same AAD) ----------
 
 function aadForKey(kvKey) {
   return new TextEncoder().encode(`ddns-worker:kv:v1:${kvKey}`);
@@ -223,17 +285,38 @@ async function kvPutJson(kv, kvKey, valueObj, kvEncKey, options = undefined) {
   }
 }
 
+// ---------- Auth record ----------
+
 async function getOrInitAuthRecord(kv, kvEncKey) {
   const existing = await kvGetJson(kv, KV_AUTH_KEY, kvEncKey);
   if (existing && existing.username && existing.salt && existing.passwordHash) {
+    // Migrate legacy records lazily: they'll be upgraded on next successful login
+    // via upgradeAuthRecordIfLegacy() below. Ensure sessionEpoch exists so token
+    // verification is consistent even before the upgrade happens.
+    if (!existing.sessionEpoch) {
+      existing.sessionEpoch = randomHex(16);
+      try {
+        await kvPutJson(kv, KV_AUTH_KEY, existing, kvEncKey);
+      } catch (_) {
+        // If KV write fails here, we still return the in-memory epoch.
+        // Sessions signed against the old (missing) epoch will simply be rejected,
+        // which is the safe direction.
+      }
+    }
+    if (!existing.kdf) existing.kdf = "sha256-legacy";
+    if (!existing.iterations) existing.iterations = 0;
     return existing;
   }
   const salt = randomHex(16);
-  const passwordHash = await sha256Hex(`${salt}:Admin`);
+  const iterations = PBKDF2_ITERATIONS;
+  const passwordHash = await pbkdf2Hex("Admin", salt, iterations);
   const record = {
     username: "Admin",
     salt,
     passwordHash,
+    kdf: "pbkdf2-sha256",
+    iterations,
+    sessionEpoch: randomHex(16),
     mustChangePassword: true,
     updatedAt: new Date().toISOString(),
   };
@@ -241,8 +324,50 @@ async function getOrInitAuthRecord(kv, kvEncKey) {
   return record;
 }
 
+// Verifies a password against the auth record and returns:
+//   { ok: true, record: maybeUpgradedRecord }
+//   { ok: false }
+// If the record is legacy sha256, a successful verify triggers an in-place
+// upgrade to PBKDF2 (with a fresh salt) and a sessionEpoch bump.
+async function verifyPassword(kv, kvEncKey, authRec, password) {
+  const candidate = String(password || "");
+  if (authRec.kdf === "sha256-legacy" || !authRec.iterations) {
+    const legacyHash = await sha256Hex(`${authRec.salt}:${candidate}`);
+    if (!timingSafeEqualHex(legacyHash, authRec.passwordHash)) {
+      return { ok: false };
+    }
+    // Upgrade to PBKDF2
+    const newSalt = randomHex(16);
+    const iterations = PBKDF2_ITERATIONS;
+    const newHash = await pbkdf2Hex(candidate, newSalt, iterations);
+    const upgraded = {
+      ...authRec,
+      salt: newSalt,
+      passwordHash: newHash,
+      kdf: "pbkdf2-sha256",
+      iterations,
+      sessionEpoch: randomHex(16),
+      updatedAt: new Date().toISOString(),
+    };
+    await kvPutJson(kv, KV_AUTH_KEY, upgraded, kvEncKey);
+    return { ok: true, record: upgraded };
+  }
+
+  const candidateHash = await pbkdf2Hex(candidate, authRec.salt, authRec.iterations);
+  if (!timingSafeEqualHex(candidateHash, authRec.passwordHash)) {
+    return { ok: false };
+  }
+  return { ok: true, record: authRec };
+}
+
+// ---------- Sessions ----------
+
 async function getSessionSigningKey(kvEncKey, authRec) {
-  const material = kvEncKey || `${authRec.salt}:${authRec.passwordHash}`;
+  // Always include KV_ENC_KEY AND salt AND sessionEpoch so that:
+  //  - rotating the password (new salt) invalidates tokens
+  //  - calling /api/logout (new sessionEpoch) invalidates tokens
+  //  - a KV blob leak alone is not enough to forge tokens when KV_ENC_KEY is set
+  const material = `${kvEncKey || ""}|${authRec.salt}|${authRec.sessionEpoch}`;
   const keyBytes = new TextEncoder().encode(material);
   return crypto.subtle.importKey(
     "raw",
@@ -255,9 +380,8 @@ async function getSessionSigningKey(kvEncKey, authRec) {
 
 async function createSession(kv, username, kvEncKey, authRec) {
   const expiresAt = Date.now() + SESSION_TTL_SECONDS * 1000;
-  const payloadB64 = bytesToBase64(
-    new TextEncoder().encode(JSON.stringify({ u: username, exp: expiresAt }))
-  );
+  const payload = { u: username, exp: expiresAt, e: authRec.sessionEpoch };
+  const payloadB64 = bytesToBase64(new TextEncoder().encode(JSON.stringify(payload)));
   const signingKey = await getSessionSigningKey(kvEncKey, authRec);
   const sigBuf = await crypto.subtle.sign(
     "HMAC",
@@ -293,45 +417,98 @@ async function getSession(kv, request, kvEncKey, authRec) {
     const decoded = JSON.parse(new TextDecoder().decode(base64ToBytes(payloadB64)));
     if (!decoded?.u || !decoded?.exp || Date.now() > Number(decoded.exp)) return null;
     if (authRec && decoded.u !== authRec.username) return null;
+    if (authRec && decoded.e !== authRec.sessionEpoch) return null;
     return { username: decoded.u, expiresAt: Number(decoded.exp) };
   } catch (_) {
     return null;
   }
 }
 
-function jsonResponse(payload, status = 200) {
+// ---------- CORS ----------
+
+// Same-origin only. The GUI is served by this Worker, so cross-origin CORS is
+// never needed. If an Origin header is present and matches the Worker origin,
+// we reflect it; otherwise we omit ACAO entirely.
+function corsHeadersFor(request) {
+  const origin = request.headers.get("Origin");
+  const self = new URL(request.url).origin;
+  const headers = {
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization",
+    Vary: "Origin",
+  };
+  if (origin && origin === self) {
+    headers["Access-Control-Allow-Origin"] = origin;
+  }
+  return headers;
+}
+
+function jsonResponse(payload, status = 200, request = null) {
+  const baseHeaders = {
+    "Content-Type": "application/json; charset=utf-8",
+  };
+  const cors = request ? corsHeadersFor(request) : {};
   return new Response(JSON.stringify(payload), {
     status,
-    headers: {
-      "Content-Type": "application/json; charset=utf-8",
-      "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type, Authorization",
-    },
+    headers: { ...baseHeaders, ...cors },
   });
 }
 
-async function applyFailedAuthRateLimit(request, env, pathname, eventName) {
+// ---------- Rate limiting ----------
+
+// Uses the Cloudflare rate-limiter binding if present; otherwise falls back to a
+// KV-backed fixed-window counter so brute-force protection works out of the box.
+async function enforceRateLimit(request, env, kv, bucket) {
+  const clientIp = request.headers.get("CF-Connecting-IP") || "unknown";
+  const key = `${bucket}:${clientIp}`;
+
+  if (env?.DDNS_RATE_LIMITER && typeof env.DDNS_RATE_LIMITER.limit === "function") {
+    const rateResult = await env.DDNS_RATE_LIMITER.limit({ key: clientIp });
+    if (rateResult && rateResult.success === false) {
+      return { limited: true };
+    }
+    return { limited: false };
+  }
+
+  if (!kv) {
+    // No limiter binding and no KV — fail open rather than lock out the GUI,
+    // but log so the operator notices.
+    console.warn("Rate limiting unavailable: no DDNS_RATE_LIMITER binding and no KV.");
+    return { limited: false };
+  }
+
+  const windowStart = Math.floor(Date.now() / 1000 / RATE_LIMIT_WINDOW_SECONDS);
+  const counterKey = `ratelimit:v1:${key}:${windowStart}`;
+  try {
+    const raw = await kv.get(counterKey, { type: "text" });
+    const count = raw ? Number(raw) : 0;
+    if (count >= RATE_LIMIT_MAX_FAILURES) {
+      return { limited: true };
+    }
+    await kv.put(counterKey, String(count + 1), {
+      expirationTtl: RATE_LIMIT_WINDOW_SECONDS + 5,
+    });
+    return { limited: false };
+  } catch (err) {
+    console.error("KV rate-limit fallback error:", err);
+    // Fail open on KV errors so a KV blip doesn't lock everyone out.
+    return { limited: false };
+  }
+}
+
+function logAuthEvent(request, eventName, extra = {}) {
   const clientIp = request.headers.get("CF-Connecting-IP") || "unknown";
   console.log(
     JSON.stringify({
       event: eventName,
       ip: clientIp,
       timestamp: new Date().toISOString(),
-      pathname,
+      ...extra,
     })
   );
-  if (env?.DDNS_RATE_LIMITER && typeof env.DDNS_RATE_LIMITER.limit === "function") {
-    const rateResult = await env.DDNS_RATE_LIMITER.limit({ key: clientIp });
-    if (rateResult && rateResult.success === false) {
-      return {
-        limited: true,
-        error: "Too many failed attempts. Try again later.",
-      };
-    }
-  }
-  return { limited: false };
 }
+
+// ---------- Assets / public index ----------
 
 async function loadPublicIndexHtml(request, env) {
   if (!env?.ASSETS || typeof env.ASSETS.fetch !== "function") {
@@ -351,6 +528,8 @@ async function loadPublicIndexHtml(request, env) {
     },
   });
 }
+
+// ---------- DDNS helpers ----------
 
 async function detectExternalIpv4(request) {
   const cfIp = (request.headers.get("CF-Connecting-IP") || "").trim();
@@ -417,7 +596,11 @@ async function listExactARecords(apiToken, zoneId, hostname) {
     return {
       ok: false,
       errorResponse: jsonResponse(
-        { ok: false, error_code: "INVALID_API_TOKEN", error: data?.errors?.[0]?.message || "Failed to list DNS records." },
+        {
+          ok: false,
+          error_code: "INVALID_API_TOKEN",
+          error: data?.errors?.[0]?.message || "Failed to list DNS records.",
+        },
         400
       ),
     };
@@ -427,7 +610,11 @@ async function listExactARecords(apiToken, zoneId, hostname) {
     return {
       ok: false,
       errorResponse: jsonResponse(
-        { ok: false, error_code: "AMBIGUOUS_RECORD", error: `Multiple A records found for hostname "${cleanHost}"` },
+        {
+          ok: false,
+          error_code: "AMBIGUOUS_RECORD",
+          error: `Multiple A records found for hostname "${cleanHost}"`,
+        },
         400
       ),
     };
@@ -435,31 +622,18 @@ async function listExactARecords(apiToken, zoneId, hostname) {
   return { ok: true, record: results.length === 1 ? results[0] : null };
 }
 
+// Returns the authoritative A record's metadata (ttl, proxied, content) from
+// the Cloudflare API. Unlike the old version, this does NOT swallow API errors
+// — it returns { ok: false, errorResponse } so callers can surface a real error
+// instead of pretending the hostname doesn't exist.
 async function getAuthoritativeRecordMeta(apiToken, zoneId, hostname) {
-  const cleanHost = normalizeHostname(hostname);
-  const headers = {
-    Authorization: `Bearer ${apiToken}`,
-    "Content-Type": "application/json",
-  };
-  const listUrl = `https://api.cloudflare.com/client/v4/zones/${encodeURIComponent(zoneId)}/dns_records?type=A&name=${encodeURIComponent(cleanHost)}`;
-  const resp = await fetch(listUrl, { headers });
-  const data = await resp.json();
-  if (!resp.ok || !data?.success) {
-    return { ok: true, found: false, ttl: null, proxied: null };
+  const lookup = await listExactARecords(apiToken, zoneId, hostname);
+  if (!lookup.ok) {
+    return { ok: false, errorResponse: lookup.errorResponse };
   }
-  const results = Array.isArray(data.result) ? data.result : [];
-  if (results.length > 1) {
-    return {
-      ok: false,
-      errorResponse: jsonResponse(
-        { ok: false, error_code: "AMBIGUOUS_RECORD", error: `Multiple A records found for hostname "${cleanHost}"` },
-        400
-      ),
-    };
-  }
-  const rec = results.length === 1 ? results[0] : null;
+  const rec = lookup.record;
   if (!rec) {
-    return { ok: true, found: false, ttl: null, proxied: false };
+    return { ok: true, found: false, ttl: null, proxied: false, content: null };
   }
   const proxied = Boolean(rec.proxied);
   const actualTtl = proxied ? 1 : Number(rec.ttl);
@@ -468,6 +642,7 @@ async function getAuthoritativeRecordMeta(apiToken, zoneId, hostname) {
     found: true,
     ttl: Number.isFinite(actualTtl) && actualTtl > 0 ? actualTtl : null,
     proxied,
+    content: rec.content || null,
   };
 }
 
@@ -520,7 +695,11 @@ async function updateCloudflareRecord(apiToken, zoneId, hostname, targetIp, ttl)
   const saveData = await saveResp.json();
   if (!saveResp.ok || !saveData?.success) {
     return jsonResponse(
-      { ok: false, error_code: "CF_UPDATE_FAILED", error: saveData?.errors?.[0]?.message || "Failed to update DNS record." },
+      {
+        ok: false,
+        error_code: "CF_UPDATE_FAILED",
+        error: saveData?.errors?.[0]?.message || "Failed to update DNS record.",
+      },
       400
     );
   }
@@ -578,7 +757,11 @@ async function createCloudflareRecord(apiToken, zoneId, hostname, targetIp, ttl)
   const createData = await createResp.json();
   if (!createResp.ok || !createData?.success) {
     return jsonResponse(
-      { ok: false, error_code: "CF_CREATE_FAILED", error: createData?.errors?.[0]?.message || "Failed to create DNS record." },
+      {
+        ok: false,
+        error_code: "CF_CREATE_FAILED",
+        error: createData?.errors?.[0]?.message || "Failed to create DNS record.",
+      },
       400
     );
   }
@@ -600,22 +783,18 @@ async function createCloudflareRecord(apiToken, zoneId, hostname, targetIp, ttl)
 
 export default {
   async fetch(request, env) {
+    const url = new URL(request.url);
+
     if (request.method === "OPTIONS") {
       return new Response(null, {
         status: 204,
-        headers: {
-          "Access-Control-Allow-Origin": "*",
-          "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-          "Access-Control-Allow-Headers": "Content-Type, Authorization",
-        },
+        headers: corsHeadersFor(request),
       });
     }
 
-    const url = new URL(request.url);
     const kv = getKv(env);
     const guiEnabled = isWebGuiEnabled(env);
 
-    // Do NOT load public/index.html when WEB_GUI is false
     if (request.method === "GET") {
       if (!guiEnabled) {
         return new Response("Not Found", { status: 404 });
@@ -627,76 +806,123 @@ export default {
     }
 
     if (request.method !== "POST") {
-      return jsonResponse({ ok: false, error_code: "METHOD_NOT_ALLOWED", error: "Method not allowed" }, 405);
+      return jsonResponse(
+        { ok: false, error_code: "METHOD_NOT_ALLOWED", error: "Method not allowed" },
+        405,
+        request
+      );
     }
 
     let payload = {};
     try {
       payload = await request.json();
     } catch (_) {
-      return jsonResponse({ ok: false, error_code: "INVALID_JSON", error: "Invalid JSON body" }, 400);
+      return jsonResponse(
+        { ok: false, error_code: "INVALID_JSON", error: "Invalid JSON body" },
+        400,
+        request
+      );
     }
 
-    // Web GUI auth & encrypted KV persistence endpoints
+    // ---------------- Web GUI API ----------------
     if (url.pathname.startsWith("/api/")) {
       if (!guiEnabled) {
-        return jsonResponse({ ok: false, error: "Web GUI is disabled (WEB_GUI=false)" }, 403);
+        return jsonResponse({ ok: false, error: "Web GUI is disabled (WEB_GUI=false)" }, 403, request);
       }
       if (!kv) {
-        return jsonResponse({ ok: false, error: "KV namespace DDNS_KV is not bound" }, 500);
+        return jsonResponse({ ok: false, error: "KV namespace DDNS_KV is not bound" }, 500, request);
       }
 
       let kvEncKey = "";
       try {
         kvEncKey = getKvEncKey(env);
       } catch (err) {
-        return jsonResponse({ ok: false, error: err?.message || "Invalid KV_ENC_KEY." }, 500);
+        console.error("KV_ENC_KEY config error:", err);
+        // Do not leak the specific config error to the client.
+        return jsonResponse({ ok: false, error: "Server configuration error." }, 500, request);
       }
 
+      // ---- /api/login ----
       if (url.pathname === "/api/login") {
         try {
           const username = String(payload?.username || "").trim();
           const password = String(payload?.password || "");
-          const authRec = await getOrInitAuthRecord(kv, kvEncKey);
-          const candidateHash = await sha256Hex(`${authRec.salt}:${password}`);
 
-          if (username !== authRec.username || candidateHash !== authRec.passwordHash) {
-            const rl = await applyFailedAuthRateLimit(request, env, url.pathname, "WRONG_GUI_CREDENTIALS");
+          const authRec = await getOrInitAuthRecord(kv, kvEncKey);
+          const verify = await verifyPassword(kv, kvEncKey, authRec, password);
+          const usernameOk = timingSafeEqualBytes(
+            new TextEncoder().encode(username),
+            new TextEncoder().encode(authRec.username)
+          );
+
+          if (!usernameOk || !verify.ok) {
+            logAuthEvent(request, "WRONG_GUI_CREDENTIALS", { pathname: url.pathname });
+            const rl = await enforceRateLimit(request, env, kv, "gui-login");
             if (rl.limited) {
-              return jsonResponse({ ok: false, error_code: "RATE_LIMITED", error: rl.error }, 429);
+              return jsonResponse(
+                { ok: false, error_code: "RATE_LIMITED", error: "Too many failed attempts. Try again later." },
+                429,
+                request
+              );
             }
-            return jsonResponse({ ok: false, error: "Invalid username or password." }, 401);
+            return jsonResponse({ ok: false, error: "Invalid username or password." }, 401, request);
           }
 
-          const sess = await createSession(kv, authRec.username, kvEncKey, authRec);
-          return jsonResponse({
-            ok: true,
-            token: sess.token,
-            username: authRec.username,
-            mustChangePassword: Boolean(authRec.mustChangePassword),
-          });
+          const effectiveAuth = verify.record;
+          const sess = await createSession(kv, effectiveAuth.username, kvEncKey, effectiveAuth);
+          return jsonResponse(
+            {
+              ok: true,
+              token: sess.token,
+              username: effectiveAuth.username,
+              mustChangePassword: Boolean(effectiveAuth.mustChangePassword),
+            },
+            200,
+            request
+          );
         } catch (err) {
-          return jsonResponse({ ok: false, error: err?.message || "Login failed." }, 500);
+          console.error("Login error:", err);
+          return jsonResponse({ ok: false, error: "Login failed." }, 500, request);
         }
       }
 
+      // ---- All other /api/* require a session ----
       let authRec = null;
       try {
         authRec = await getOrInitAuthRecord(kv, kvEncKey);
       } catch (err) {
-        return jsonResponse({ ok: false, error: err?.message || "Auth lookup failed." }, 500);
+        console.error("Auth lookup error:", err);
+        return jsonResponse({ ok: false, error: "Auth lookup failed." }, 500, request);
       }
 
       let sess = null;
       try {
         sess = await getSession(kv, request, kvEncKey, authRec);
       } catch (err) {
-        return jsonResponse({ ok: false, error: err?.message || "Session check failed." }, 500);
+        console.error("Session check error:", err);
+        return jsonResponse({ ok: false, error: "Session check failed." }, 500, request);
       }
       if (!sess) {
-        return jsonResponse({ ok: false, error: "Unauthorized" }, 401);
+        return jsonResponse({ ok: false, error: "Unauthorized" }, 401, request);
       }
 
+      // ---- /api/logout ----
+      if (url.pathname === "/api/logout") {
+        try {
+          const rotated = {
+            ...authRec,
+            sessionEpoch: randomHex(16),
+            updatedAt: new Date().toISOString(),
+          };
+          await kvPutJson(kv, KV_AUTH_KEY, rotated, kvEncKey);
+          return jsonResponse({ ok: true }, 200, request);
+        } catch (err) {
+          console.error("Logout error:", err);
+          return jsonResponse({ ok: false, error: "Logout failed." }, 500, request);
+        }
+      }
+
+      // ---- /api/change-password and /api/settings/credentials ----
       if (url.pathname === "/api/change-password" || url.pathname === "/api/settings/credentials") {
         try {
           const nextUsername =
@@ -705,73 +931,106 @@ export default {
               : authRec.username;
           const userErr = validateUsername(nextUsername);
           if (userErr) {
-            return jsonResponse({ ok: false, error: userErr }, 400);
+            return jsonResponse({ ok: false, error: userErr }, 400, request);
           }
 
           const newPassword = String(payload?.newPassword || "");
           let nextSalt = authRec.salt;
           let nextHash = authRec.passwordHash;
+          let nextKdf = authRec.kdf || "pbkdf2-sha256";
+          let nextIterations = authRec.iterations || PBKDF2_ITERATIONS;
 
           if (newPassword) {
             const errMsg = validateStrongPassword(newPassword);
             if (errMsg) {
-              return jsonResponse({ ok: false, error: errMsg }, 400);
+              return jsonResponse({ ok: false, error: errMsg }, 400, request);
             }
             nextSalt = randomHex(16);
-            nextHash = await sha256Hex(`${nextSalt}:${newPassword}`);
+            nextIterations = PBKDF2_ITERATIONS;
+            nextHash = await pbkdf2Hex(newPassword, nextSalt, nextIterations);
+            nextKdf = "pbkdf2-sha256";
           } else if (authRec.mustChangePassword) {
-            return jsonResponse({ ok: false, error: "Password must be set on first login." }, 400);
+            return jsonResponse(
+              { ok: false, error: "Password must be set on first login." },
+              400,
+              request
+            );
           }
 
+          // Bumping sessionEpoch invalidates ALL outstanding tokens, including
+          // the caller's — we return a fresh token so the caller stays logged in.
           const updatedAuth = {
             ...authRec,
             username: nextUsername,
             salt: nextSalt,
             passwordHash: nextHash,
+            kdf: nextKdf,
+            iterations: nextIterations,
+            sessionEpoch: randomHex(16),
             mustChangePassword: false,
             updatedAt: new Date().toISOString(),
           };
           await kvPutJson(kv, KV_AUTH_KEY, updatedAuth, kvEncKey);
           const freshSess = await createSession(kv, updatedAuth.username, kvEncKey, updatedAuth);
-          return jsonResponse({
-            ok: true,
-            username: updatedAuth.username,
-            mustChangePassword: false,
-            token: freshSess.token,
-          });
+          return jsonResponse(
+            {
+              ok: true,
+              username: updatedAuth.username,
+              mustChangePassword: false,
+              token: freshSess.token,
+            },
+            200,
+            request
+          );
         } catch (err) {
-          return jsonResponse({ ok: false, error: err?.message || "Failed to update credentials." }, 500);
+          console.error("Credential update error:", err);
+          return jsonResponse({ ok: false, error: "Failed to update credentials." }, 500, request);
         }
       }
 
       if (authRec.mustChangePassword) {
-        return jsonResponse({ ok: false, error: "Password change required before accessing state." }, 403);
+        return jsonResponse(
+          { ok: false, error: "Password change required before accessing state." },
+          403,
+          request
+        );
       }
 
+      // ---- /api/state/get ----
       if (url.pathname === "/api/state/get") {
         try {
           const decoded = await kvGetJson(kv, KV_STATE_KEY, kvEncKey);
           if (!decoded) {
-            return jsonResponse({
+            return jsonResponse(
+              {
+                ok: true,
+                username: authRec.username,
+                mustChangePassword: false,
+                encrypted: Boolean(kvEncKey),
+                slots: [],
+              },
+              200,
+              request
+            );
+          }
+          return jsonResponse(
+            {
               ok: true,
               username: authRec.username,
               mustChangePassword: false,
               encrypted: Boolean(kvEncKey),
-              slots: [],
-            });
-          }
-          return jsonResponse({
-            ok: true,
-            username: authRec.username,
-            mustChangePassword: false,
-            encrypted: Boolean(kvEncKey),
-            slots: Array.isArray(decoded?.slots) ? decoded.slots : [],
-          });
+              slots: Array.isArray(decoded?.slots) ? decoded.slots : [],
+            },
+            200,
+            request
+          );
         } catch (err) {
-          return jsonResponse({ ok: false, error: err?.message || "Failed to read KV state." }, 500);
+          console.error("State read error:", err);
+          return jsonResponse({ ok: false, error: "Failed to read KV state." }, 500, request);
         }
       }
 
+      // ---- /api/state/save ----
       if (url.pathname === "/api/state/save") {
         try {
           const incomingSlots = Array.isArray(payload?.slots) ? payload.slots : [];
@@ -789,19 +1048,33 @@ export default {
             { slots: sanitized, updatedAt: new Date().toISOString() },
             kvEncKey
           );
-          return jsonResponse({ ok: true, encrypted: Boolean(kvEncKey), count: sanitized.length });
+          return jsonResponse(
+            { ok: true, encrypted: Boolean(kvEncKey), count: sanitized.length },
+            200,
+            request
+          );
         } catch (err) {
-          return jsonResponse({ ok: false, error: err?.message || "Failed to save KV state." }, 500);
+          console.error("State save error:", err);
+          return jsonResponse({ ok: false, error: "Failed to save KV state." }, 500, request);
         }
       }
 
-      return jsonResponse({ ok: false, error: "Unknown endpoint" }, 404);
+      return jsonResponse({ ok: false, error: "Unknown endpoint" }, 404, request);
     }
 
-    // Standard DDNS update endpoint: breaks cleanly if secrets/zone are missing
+    // ---------------- DDNS update endpoint ----------------
+    // NOTE: the DDNS secret is a zone-wide write credential: anyone with it can
+    // point any A record in the configured zone at any IPv4. If you need
+    // per-host scoping, add a DDNS_ALLOWED_HOSTS env var (comma-separated
+    // suffixes) and reject hostnames that don't match.
     const reqCheck = assertRequiredSecrets(env, true);
     if (!reqCheck.ok) {
-      return jsonResponse({ ok: false, error_code: reqCheck.code, error: reqCheck.error }, 500);
+      console.error("DDNS config error:", reqCheck.code);
+      return jsonResponse(
+        { ok: false, error_code: reqCheck.code, error: reqCheck.error },
+        500,
+        request
+      );
     }
 
     const authHeader = (request.headers.get("Authorization") || "").trim();
@@ -810,20 +1083,19 @@ export default {
       : "";
 
     if (!providedSecret || providedSecret !== reqCheck.ddnsSecret) {
-      const rl = await applyFailedAuthRateLimit(request, env, url.pathname, "WRONG_DDNS_SECRET");
+      logAuthEvent(request, "WRONG_DDNS_SECRET", { pathname: url.pathname });
+      const rl = await enforceRateLimit(request, env, kv, "ddns-secret");
       if (rl.limited) {
         return jsonResponse(
-          {
-            ok: false,
-            error_code: "RATE_LIMITED",
-            error: rl.error,
-          },
-          429
+          { ok: false, error_code: "RATE_LIMITED", error: "Too many failed attempts. Try again later." },
+          429,
+          request
         );
       }
       return jsonResponse(
         { ok: false, error_code: "WRONG_DDNS_SECRET", error: "Invalid DDNS secret" },
-        401
+        401,
+        request
       );
     }
 
@@ -833,10 +1105,18 @@ export default {
     const ttl = Number(payload?.ttl ?? 1);
 
     if (!hostname) {
-      return jsonResponse({ ok: false, error_code: "MISSING_HOSTNAME", error: "Hostname is required" }, 400);
+      return jsonResponse(
+        { ok: false, error_code: "MISSING_HOSTNAME", error: "Hostname is required" },
+        400,
+        request
+      );
     }
     if (!TTL_ALLOWED.has(ttl)) {
-      return jsonResponse({ ok: false, error_code: "INVALID_TTL", error: "Invalid TTL value" }, 400);
+      return jsonResponse(
+        { ok: false, error_code: "INVALID_TTL", error: "Invalid TTL value" },
+        400,
+        request
+      );
     }
 
     try {
@@ -846,7 +1126,11 @@ export default {
         let targetIp = externalIp;
         if (customIp) {
           if (!isValidIpv4(customIp)) {
-            return jsonResponse({ ok: false, error_code: "INVALID_IP", error: "Invalid custom IPv4 address" }, 400);
+            return jsonResponse(
+              { ok: false, error_code: "INVALID_IP", error: "Invalid custom IPv4 address" },
+              400,
+              request
+            );
           }
           targetIp = customIp;
         }
@@ -867,7 +1151,8 @@ export default {
               error_code: "HOSTNAME_NOT_FOUND",
               error: `Hostname "${hostname}" not found`,
             },
-            404
+            404,
+            request
           );
         }
       }
@@ -878,52 +1163,78 @@ export default {
           ? "Proxied"
           : proxiedFlag === false
             ? "DNS Only"
-            : dnsInfo.ipv4 && dnsInfo.ipv4 === externalIp
-              ? "DNS Only"
-              : dnsInfo.ipv4
-                ? "Proxied / Unknown"
-                : "Unknown";
+            : "Unknown";
       const actualRecordTtl = recordMeta.ttl;
 
       if (action === "check") {
-        return jsonResponse({
-          ok: true,
-          hostname,
-          record_type: dnsInfo.recordType,
-          proxied: proxiedFlag,
-          proxy_status: proxyStatus,
-          configured_ip: dnsInfo.ipv4,
-          external_ip: externalIp,
-          ttl: actualRecordTtl,
-          match: dnsInfo.ipv4 === externalIp,
-        });
+        return jsonResponse(
+          {
+            ok: true,
+            hostname,
+            record_type: dnsInfo.recordType,
+            proxied: proxiedFlag,
+            proxy_status: proxyStatus,
+            found_in_zone: recordMeta.found,
+            configured_ip: dnsInfo.ipv4,
+            external_ip: externalIp,
+            ttl: actualRecordTtl,
+            match: dnsInfo.ipv4 === externalIp,
+          },
+          200,
+          request
+        );
       }
 
       let targetIp = externalIp;
       if (customIp) {
         if (!isValidIpv4(customIp)) {
-          return jsonResponse({ ok: false, error_code: "INVALID_IP", error: "Invalid custom IPv4 address" }, 400);
+          return jsonResponse(
+            { ok: false, error_code: "INVALID_IP", error: "Invalid custom IPv4 address" },
+            400,
+            request
+          );
         }
         targetIp = customIp;
       }
 
-      if (action !== "force_update" && dnsInfo.ipv4 === targetIp) {
-        return jsonResponse({
-          ok: true,
-          updated: false,
-          hostname,
-          record_type: dnsInfo.recordType,
-          proxied: proxiedFlag,
-          proxy_status: proxyStatus,
-          previous_ip: dnsInfo.ipv4,
-          ip: targetIp,
-          ttl: actualRecordTtl,
-        });
+      // Compare against the AUTHORITATIVE record, not public DNS, to avoid
+      // skipping an update due to stale resolver cache.
+      if (
+        action !== "force_update" &&
+        recordMeta.found &&
+        recordMeta.content === targetIp
+      ) {
+        return jsonResponse(
+          {
+            ok: true,
+            updated: false,
+            hostname,
+            record_type: dnsInfo.recordType,
+            proxied: proxiedFlag,
+            proxy_status: proxyStatus,
+            previous_ip: recordMeta.content,
+            ip: targetIp,
+            ttl: actualRecordTtl,
+          },
+          200,
+          request
+        );
       }
 
-      return await updateCloudflareRecord(reqCheck.apiToken, reqCheck.zoneId, hostname, targetIp, ttl);
+      return await updateCloudflareRecord(
+        reqCheck.apiToken,
+        reqCheck.zoneId,
+        hostname,
+        targetIp,
+        ttl
+      );
     } catch (err) {
-      return jsonResponse({ ok: false, error_code: "INTERNAL_ERROR", error: err?.message || "Unexpected error" }, 500);
+      console.error("DDNS handler error:", err);
+      return jsonResponse(
+        { ok: false, error_code: "INTERNAL_ERROR", error: "Unexpected error" },
+        500,
+        request
+      );
     }
   },
 };

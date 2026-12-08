@@ -129,12 +129,14 @@ def format_record_ttl(ttl_seconds: int | float | str | None) -> str:
 
 
 def format_proxy_status(proxied_flag: bool | None, external_ip: str | None, dns_ip: str | None) -> str:
+    # Only report what we can actually prove. The old fallback guessed
+    # "DNS Only" when public DNS matched the external IP, but that's not
+    # authoritative when the record is proxied with a matching origin IP.
+    # The Worker now returns proxied/proxy_status explicitly, so this
+    # fallback is only used when those fields are missing — and it no
+    # longer guesses.
     if isinstance(proxied_flag, bool):
         return "Proxied" if proxied_flag else "DNS Only"
-    if dns_ip and external_ip and dns_ip == external_ip:
-        return "DNS Only"
-    if dns_ip:
-        return "Proxied / Unknown"
     return "Unknown"
 
 
@@ -415,22 +417,22 @@ def call_ddns_worker(
     clean_ip = validate_ipv4(target_ip) if target_ip.strip() else ""
     selected_label = ttl_label.strip()
 
-    if action == "check":
-        ttl_seconds = TTL_LABEL_TO_SECONDS.get(selected_label, 1)
-    else:
-        if selected_label not in TTL_LABEL_TO_SECONDS:
-            raise ValueError("Select a TTL value from the dropdown first.")
-        ttl_seconds = TTL_LABEL_TO_SECONDS[selected_label]
-
     clean_hostname = hostname.strip().lower().rstrip(".")
 
     body_dict: dict[str, object] = {
         "action": action,
         "hostname": clean_hostname,
         "ip": clean_ip,
-        "ttl": ttl_seconds,
     }
-    if selected_label in TTL_LABEL_TO_SECONDS:
+
+    # TTL is irrelevant for "check" — the Worker validates it up front even
+    # for check, so only send it for actions that actually write the record.
+    # For "check", omit it entirely (the Worker defaults to 1, which is
+    # allowed, but not sending it makes the intent explicit).
+    if action != "check":
+        if selected_label not in TTL_LABEL_TO_SECONDS:
+            raise ValueError("Select a TTL value from the dropdown first.")
+        body_dict["ttl"] = TTL_LABEL_TO_SECONDS[selected_label]
         body_dict["ttl_label"] = selected_label
 
     payload = json.dumps(body_dict).encode("utf-8")
@@ -842,12 +844,22 @@ class HorizontalDdnsGuiApp:
                     if external_ip and external_ip != "-":
                         slot.set_ip_field_if_empty(external_ip)
 
+                    # found_in_zone is new in the hardened Worker: it tells us
+                    # whether the hostname exists in *this* Worker's zone, vs.
+                    # merely resolving via public DNS (e.g. managed elsewhere).
+                    found_in_zone = result.get("found_in_zone")
+                    scope_note = ""
+                    if found_in_zone is False and configured_ip != "None":
+                        scope_note = " (not managed by this Worker's zone)"
+                    elif found_in_zone is False and configured_ip == "None":
+                        scope_note = " (not found anywhere)"
+
                     comparison = "Match" if is_match else "Mismatch"
                     slot.set_status(
                         f"[{timestamp()}] Check Complete ({hostname})\n"
                         f"Record Type         : {record_type}\n"
                         f"Proxy Status        : {proxy_status}\n"
-                        f"Configured DNS IP   : {configured_ip}\n"
+                        f"Configured DNS IP   : {configured_ip}{scope_note}\n"
                         f"Current External IP : {external_ip or '-'}\n"
                         f"Record TTL          : {ttl_display}\n"
                         f"Result              : {comparison} (no update)"
