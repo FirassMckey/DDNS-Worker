@@ -66,7 +66,6 @@ function assertRequiredSecrets(env, requireDdnsSecret = true) {
   return { ok: true, ddnsSecret, apiToken, zoneId };
 }
 
-// Reject leading zeros so "01.2.3.4" doesn't slip past and fail later in CF.
 function isValidIpv4(ip) {
   if (typeof ip !== "string") return false;
   const parts = ip.trim().split(".");
@@ -141,37 +140,6 @@ function randomHex(bytes = 24) {
   return [...arr].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-// Constant-time compare for equal-length byte arrays (returns false on length mismatch).
-// WebCrypto's crypto.subtle.timingSafeEqual is not available in all Workers runtimes,
-// so we do a length-checked XOR accumulator.
-function timingSafeEqualBytes(a, b) {
-  const ab = a instanceof Uint8Array ? a : new Uint8Array(a);
-  const bb = b instanceof Uint8Array ? b : new Uint8Array(b);
-  if (ab.length !== bb.length) return false;
-  let diff = 0;
-  for (let i = 0; i < ab.length; i += 1) diff |= ab[i] ^ bb[i];
-  return diff === 0;
-}
-
-function timingSafeEqualHex(aHex, bHex) {
-  try {
-    return timingSafeEqualBytes(base64ToBytes(hexToBase64(aHex)), base64ToBytes(hexToBase64(bHex)));
-  } catch (_) {
-    return false;
-  }
-}
-
-function hexToBase64(hex) {
-  const clean = String(hex || "");
-  if (clean.length % 2 !== 0) throw new Error("bad hex");
-  const bytes = new Uint8Array(clean.length / 2);
-  for (let i = 0; i < bytes.length; i += 1) {
-    bytes[i] = parseInt(clean.substr(i * 2, 2), 16);
-  }
-  return bytesToBase64(bytes);
-}
-
-// PBKDF2-SHA256 via WebCrypto. Returns hex.
 async function pbkdf2Hex(password, saltHex, iterations = PBKDF2_ITERATIONS) {
   const enc = new TextEncoder();
   const keyMaterial = await crypto.subtle.importKey(
@@ -184,7 +152,7 @@ async function pbkdf2Hex(password, saltHex, iterations = PBKDF2_ITERATIONS) {
   const bits = await crypto.subtle.deriveBits(
     {
       name: "PBKDF2",
-      salt: new TextEncoder().encode(saltHex),
+      salt: enc.encode(String(saltHex)),
       iterations,
       hash: "SHA-256",
     },
@@ -194,7 +162,7 @@ async function pbkdf2Hex(password, saltHex, iterations = PBKDF2_ITERATIONS) {
   return toHex(bits);
 }
 
-// ---------- KV encryption (unchanged design, same AAD) ----------
+// ---------- KV encryption ----------
 
 function aadForKey(kvKey) {
   return new TextEncoder().encode(`ddns-worker:kv:v1:${kvKey}`);
@@ -288,25 +256,21 @@ async function kvPutJson(kv, kvKey, valueObj, kvEncKey, options = undefined) {
 // ---------- Auth record ----------
 
 async function getOrInitAuthRecord(kv, kvEncKey) {
-  const existing = await kvGetJson(kv, KV_AUTH_KEY, kvEncKey);
+  let existing = null;
+  try {
+    existing = await kvGetJson(kv, KV_AUTH_KEY, kvEncKey);
+  } catch (err) {
+    console.error("Auth record unreadable, re-initializing:", err?.message || err);
+    existing = null;
+  }
+
   if (existing && existing.username && existing.salt && existing.passwordHash) {
-    // Migrate legacy records lazily: they'll be upgraded on next successful login
-    // via upgradeAuthRecordIfLegacy() below. Ensure sessionEpoch exists so token
-    // verification is consistent even before the upgrade happens.
-    if (!existing.sessionEpoch) {
-      existing.sessionEpoch = randomHex(16);
-      try {
-        await kvPutJson(kv, KV_AUTH_KEY, existing, kvEncKey);
-      } catch (_) {
-        // If KV write fails here, we still return the in-memory epoch.
-        // Sessions signed against the old (missing) epoch will simply be rejected,
-        // which is the safe direction.
-      }
-    }
+    if (!existing.sessionEpoch) existing.sessionEpoch = randomHex(16);
     if (!existing.kdf) existing.kdf = "sha256-legacy";
     if (!existing.iterations) existing.iterations = 0;
     return existing;
   }
+
   const salt = randomHex(16);
   const iterations = PBKDF2_ITERATIONS;
   const passwordHash = await pbkdf2Hex("Admin", salt, iterations);
@@ -324,19 +288,14 @@ async function getOrInitAuthRecord(kv, kvEncKey) {
   return record;
 }
 
-// Verifies a password against the auth record and returns:
-//   { ok: true, record: maybeUpgradedRecord }
-//   { ok: false }
-// If the record is legacy sha256, a successful verify triggers an in-place
-// upgrade to PBKDF2 (with a fresh salt) and a sessionEpoch bump.
 async function verifyPassword(kv, kvEncKey, authRec, password) {
   const candidate = String(password || "");
+
   if (authRec.kdf === "sha256-legacy" || !authRec.iterations) {
     const legacyHash = await sha256Hex(`${authRec.salt}:${candidate}`);
-    if (!timingSafeEqualHex(legacyHash, authRec.passwordHash)) {
+    if (legacyHash !== authRec.passwordHash) {
       return { ok: false };
     }
-    // Upgrade to PBKDF2
     const newSalt = randomHex(16);
     const iterations = PBKDF2_ITERATIONS;
     const newHash = await pbkdf2Hex(candidate, newSalt, iterations);
@@ -354,7 +313,7 @@ async function verifyPassword(kv, kvEncKey, authRec, password) {
   }
 
   const candidateHash = await pbkdf2Hex(candidate, authRec.salt, authRec.iterations);
-  if (!timingSafeEqualHex(candidateHash, authRec.passwordHash)) {
+  if (candidateHash !== authRec.passwordHash) {
     return { ok: false };
   }
   return { ok: true, record: authRec };
@@ -363,10 +322,6 @@ async function verifyPassword(kv, kvEncKey, authRec, password) {
 // ---------- Sessions ----------
 
 async function getSessionSigningKey(kvEncKey, authRec) {
-  // Always include KV_ENC_KEY AND salt AND sessionEpoch so that:
-  //  - rotating the password (new salt) invalidates tokens
-  //  - calling /api/logout (new sessionEpoch) invalidates tokens
-  //  - a KV blob leak alone is not enough to forge tokens when KV_ENC_KEY is set
   const material = `${kvEncKey || ""}|${authRec.salt}|${authRec.sessionEpoch}`;
   const keyBytes = new TextEncoder().encode(material);
   return crypto.subtle.importKey(
@@ -426,9 +381,6 @@ async function getSession(kv, request, kvEncKey, authRec) {
 
 // ---------- CORS ----------
 
-// Same-origin only. The GUI is served by this Worker, so cross-origin CORS is
-// never needed. If an Origin header is present and matches the Worker origin,
-// we reflect it; otherwise we omit ACAO entirely.
 function corsHeadersFor(request) {
   const origin = request.headers.get("Origin");
   const self = new URL(request.url).origin;
@@ -456,8 +408,6 @@ function jsonResponse(payload, status = 200, request = null) {
 
 // ---------- Rate limiting ----------
 
-// Uses the Cloudflare rate-limiter binding if present; otherwise falls back to a
-// KV-backed fixed-window counter so brute-force protection works out of the box.
 async function enforceRateLimit(request, env, kv, bucket) {
   const clientIp = request.headers.get("CF-Connecting-IP") || "unknown";
   const key = `${bucket}:${clientIp}`;
@@ -471,8 +421,6 @@ async function enforceRateLimit(request, env, kv, bucket) {
   }
 
   if (!kv) {
-    // No limiter binding and no KV — fail open rather than lock out the GUI,
-    // but log so the operator notices.
     console.warn("Rate limiting unavailable: no DDNS_RATE_LIMITER binding and no KV.");
     return { limited: false };
   }
@@ -491,7 +439,6 @@ async function enforceRateLimit(request, env, kv, bucket) {
     return { limited: false };
   } catch (err) {
     console.error("KV rate-limit fallback error:", err);
-    // Fail open on KV errors so a KV blip doesn't lock everyone out.
     return { limited: false };
   }
 }
@@ -508,7 +455,7 @@ function logAuthEvent(request, eventName, extra = {}) {
   );
 }
 
-// ---------- Assets / public index ----------
+// ---------- Assets ----------
 
 async function loadPublicIndexHtml(request, env) {
   if (!env?.ASSETS || typeof env.ASSETS.fetch !== "function") {
@@ -622,10 +569,6 @@ async function listExactARecords(apiToken, zoneId, hostname) {
   return { ok: true, record: results.length === 1 ? results[0] : null };
 }
 
-// Returns the authoritative A record's metadata (ttl, proxied, content) from
-// the Cloudflare API. Unlike the old version, this does NOT swallow API errors
-// — it returns { ok: false, errorResponse } so callers can surface a real error
-// instead of pretending the hostname doesn't exist.
 async function getAuthoritativeRecordMeta(apiToken, zoneId, hostname) {
   const lookup = await listExactARecords(apiToken, zoneId, hostname);
   if (!lookup.ok) {
@@ -838,7 +781,6 @@ export default {
         kvEncKey = getKvEncKey(env);
       } catch (err) {
         console.error("KV_ENC_KEY config error:", err);
-        // Do not leak the specific config error to the client.
         return jsonResponse({ ok: false, error: "Server configuration error." }, 500, request);
       }
 
@@ -850,10 +792,7 @@ export default {
 
           const authRec = await getOrInitAuthRecord(kv, kvEncKey);
           const verify = await verifyPassword(kv, kvEncKey, authRec, password);
-          const usernameOk = timingSafeEqualBytes(
-            new TextEncoder().encode(username),
-            new TextEncoder().encode(authRec.username)
-          );
+          const usernameOk = username === authRec.username;
 
           if (!usernameOk || !verify.ok) {
             logAuthEvent(request, "WRONG_GUI_CREDENTIALS", { pathname: url.pathname });
@@ -881,8 +820,12 @@ export default {
             request
           );
         } catch (err) {
-          console.error("Login error:", err);
-          return jsonResponse({ ok: false, error: "Login failed." }, 500, request);
+          console.error("Login error:", err && err.stack ? err.stack : err);
+          return jsonResponse(
+            { ok: false, error: "Login failed.", detail: String(err?.message || err) },
+            500,
+            request
+          );
         }
       }
 
@@ -957,8 +900,6 @@ export default {
             );
           }
 
-          // Bumping sessionEpoch invalidates ALL outstanding tokens, including
-          // the caller's — we return a fresh token so the caller stays logged in.
           const updatedAuth = {
             ...authRec,
             username: nextUsername,
@@ -1063,10 +1004,6 @@ export default {
     }
 
     // ---------------- DDNS update endpoint ----------------
-    // NOTE: the DDNS secret is a zone-wide write credential: anyone with it can
-    // point any A record in the configured zone at any IPv4. If you need
-    // per-host scoping, add a DDNS_ALLOWED_HOSTS env var (comma-separated
-    // suffixes) and reject hostnames that don't match.
     const reqCheck = assertRequiredSecrets(env, true);
     if (!reqCheck.ok) {
       console.error("DDNS config error:", reqCheck.code);
@@ -1197,8 +1134,6 @@ export default {
         targetIp = customIp;
       }
 
-      // Compare against the AUTHORITATIVE record, not public DNS, to avoid
-      // skipping an update due to stale resolver cache.
       if (
         action !== "force_update" &&
         recordMeta.found &&
