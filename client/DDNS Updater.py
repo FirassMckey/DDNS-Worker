@@ -375,6 +375,7 @@ def call_ddns_worker(
     action: str,
     hostname: str,
     target_ip: str = "",
+    enable_ipv6: bool = False,
     target_ipv6: str = "",
     ttl_label: str = "",
     proxied: bool = False,
@@ -386,7 +387,7 @@ def call_ddns_worker(
         raise RuntimeError("Invalid DDNS secret")
 
     clean_ip = validate_ipv4(target_ip) if target_ip.strip() else ""
-    clean_ipv6 = validate_ipv6(target_ipv6) if target_ipv6.strip() else ""
+    clean_ipv6 = validate_ipv6(target_ipv6) if (enable_ipv6 and target_ipv6.strip()) else ""
     selected_label = ttl_label.strip()
     clean_hostname = hostname.strip().lower().rstrip(".")
 
@@ -394,6 +395,7 @@ def call_ddns_worker(
         "action": action,
         "hostname": clean_hostname,
         "ip": clean_ip,
+        "enable_ipv6": bool(enable_ipv6),
         "ipv6": clean_ipv6,
         "proxied": bool(proxied),
     }
@@ -870,6 +872,7 @@ class HorizontalDdnsGuiApp:
                         "check",
                         hostname,
                         custom_ip_input,
+                        ipv6_enabled,
                         custom_ipv6_input,
                         ttl_label,
                         proxied_flag,
@@ -924,6 +927,7 @@ class HorizontalDdnsGuiApp:
                     action_mode,
                     hostname,
                     desired_ip,
+                    ipv6_enabled,
                     desired_ipv6,
                     ttl_label,
                     proxied_flag,

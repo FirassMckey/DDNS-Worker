@@ -725,6 +725,7 @@
             action,
             hostname,
             ip: slot.ip.trim(),
+            enable_ipv6: ipv6Enabled,
             ipv6: ipv6Enabled ? (slot.ipv6 || "").trim() : "",
             ttl: Number(slot.ttl) || 1,
             proxied: Boolean(slot.proxied),
@@ -786,7 +787,7 @@
             `Record Type            : ${data.record_type || (ipv6Enabled ? "A + AAAA" : "A")}\n` +
             `Proxy Status           : ${proxyDisplay}\n` +
             `Created IPv4           : ${data.ip || "None"}\n` +
-            `Created IPv6           : ${data.ipv6 || "None"}\n` +
+            `Created IPv6           : ${ipv6Enabled ? (data.ipv6 || "None") : "Disabled"}\n` +
             `Record TTL             : ${ttlDisplay}\n` +
             `Status                 : Created on Cloudflare`
           );
@@ -799,7 +800,7 @@
             `Record Type            : ${data.record_type || (ipv6Enabled ? "A + AAAA" : "A")}\n` +
             `Proxy Status           : ${proxyDisplay}\n` +
             `Previous IPv4 / v6     : ${data.previous_ip || "None"} / ${data.previous_ipv6 || "None"}\n` +
-            `New IPv4 / v6          : ${data.ip || "None"} / ${data.ipv6 || "None"}\n` +
+            `New IPv4 / v6          : ${data.ip || "None"} / ${ipv6Enabled ? (data.ipv6 || "None") : (data.ipv6 || "Disabled")}\n` +
             `Record TTL             : ${ttlDisplay}\n` +
             `Status                 : ${data.updated ? "Updated on Cloudflare" : "No update needed"}`
           );

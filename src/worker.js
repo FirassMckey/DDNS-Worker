@@ -576,12 +576,12 @@ async function upsertSingleRecord(apiToken, zoneId, hostname, recordType, conten
   return { ok: true, record: data.result, changed: true };
 }
 
-async function createCloudflareRecords(apiToken, zoneId, hostname, targetIpv4, targetIpv6, ttl, proxied) {
+async function createCloudflareRecords(apiToken, zoneId, hostname, targetIpv4, targetIpv6, enableIpv6, ttl, proxied) {
   const cleanHost = normalizeHostname(hostname);
   const state = await getAuthoritativeRecordsState(apiToken, zoneId, cleanHost);
   if (!state.ok) return state.errorResponse;
 
-  if ((targetIpv4 && state.aRecord) || (targetIpv6 && state.aaaaRecord)) {
+  if ((targetIpv4 && state.aRecord) || (enableIpv6 && targetIpv6 && state.aaaaRecord)) {
     return jsonResponse(
       {
         ok: false,
@@ -592,7 +592,7 @@ async function createCloudflareRecords(apiToken, zoneId, hostname, targetIpv4, t
     );
   }
 
-  if (!targetIpv4 && !targetIpv6) {
+  if (!targetIpv4 && !(enableIpv6 && targetIpv6)) {
     return jsonResponse(
       {
         ok: false,
@@ -617,7 +617,7 @@ async function createCloudflareRecords(apiToken, zoneId, hostname, targetIpv4, t
     createdA = resA.record;
   }
 
-  if (targetIpv6) {
+  if (enableIpv6 && targetIpv6) {
     const resAaaa = await upsertSingleRecord(apiToken, zoneId, cleanHost, "AAAA", targetIpv6, effectiveTtl, effectiveProxied, null);
     if (!resAaaa.ok) {
       return jsonResponse({ ok: false, error_code: resAaaa.code, error: resAaaa.error }, 400);
@@ -639,14 +639,14 @@ async function createCloudflareRecords(apiToken, zoneId, hostname, targetIpv4, t
     hostname: cleanHost,
     record_type: recordType,
     ip: createdA?.content || targetIpv4 || null,
-    ipv6: createdAaaa?.content || targetIpv6 || null,
+    ipv6: createdAaaa?.content || (enableIpv6 ? targetIpv6 : null),
     ttl: reportedTtl,
     proxied: savedProxied,
     proxy_status: savedProxied ? "Proxied" : "DNS Only",
   });
 }
 
-async function updateCloudflareRecords(apiToken, zoneId, hostname, targetIpv4, targetIpv6, ttl, requestedProxied, forceUpdate) {
+async function updateCloudflareRecords(apiToken, zoneId, hostname, targetIpv4, targetIpv6, enableIpv6, ttl, requestedProxied, forceUpdate) {
   const cleanHost = normalizeHostname(hostname);
   const state = await getAuthoritativeRecordsState(apiToken, zoneId, cleanHost);
   if (!state.ok) return state.errorResponse;
@@ -669,7 +669,8 @@ async function updateCloudflareRecords(apiToken, zoneId, hostname, targetIpv4, t
   const prevIpv6 = state.aaaaRecord?.content || null;
 
   const finalIpv4 = targetIpv4 || prevIpv4;
-  const finalIpv6 = targetIpv6 || prevIpv6;
+  // Only set or update AAAA when enableIpv6 is explicitly enabled
+  const finalIpv6 = enableIpv6 ? (targetIpv6 || prevIpv6) : null;
 
   const aNeedsWrite = Boolean(finalIpv4) && (
     forceUpdate ||
@@ -679,7 +680,7 @@ async function updateCloudflareRecords(apiToken, zoneId, hostname, targetIpv4, t
     (!targetProxied && Number(state.aRecord.ttl) !== effectiveTtl)
   );
 
-  const aaaaNeedsWrite = Boolean(finalIpv6) && (
+  const aaaaNeedsWrite = Boolean(enableIpv6 && finalIpv6) && (
     forceUpdate ||
     !state.aaaaRecord ||
     state.aaaaRecord.content !== finalIpv6 ||
@@ -698,7 +699,7 @@ async function updateCloudflareRecords(apiToken, zoneId, hostname, targetIpv4, t
       previous_ip: prevIpv4,
       previous_ipv6: prevIpv6,
       ip: finalIpv4,
-      ipv6: finalIpv6,
+      ipv6: enableIpv6 ? finalIpv6 : prevIpv6,
       ttl: state.ttl,
     });
   }
@@ -738,7 +739,7 @@ async function updateCloudflareRecords(apiToken, zoneId, hostname, targetIpv4, t
     previous_ip: prevIpv4,
     previous_ipv6: prevIpv6,
     ip: updatedA?.content || finalIpv4 || null,
-    ipv6: updatedAaaa?.content || finalIpv6 || null,
+    ipv6: updatedAaaa?.content || (enableIpv6 ? finalIpv6 : prevIpv6) || null,
     ttl: reportedTtl,
     proxied: savedProxied,
     proxy_status: savedProxied ? "Proxied" : "DNS Only",
@@ -762,7 +763,6 @@ export default {
     const kv = getKv(env);
     const guiEnabled = isWebGuiEnabled(env);
 
-    // Do NOT load public/index.html when WEB_GUI is false
     if (request.method === "GET") {
       if (!guiEnabled) {
         return new Response("Not Found", { status: 404 });
@@ -784,7 +784,6 @@ export default {
       return jsonResponse({ ok: false, error_code: "INVALID_JSON", error: "Invalid JSON body" }, 400);
     }
 
-    // Web GUI auth & encrypted KV persistence endpoints
     if (url.pathname.startsWith("/api/")) {
       if (!guiEnabled) {
         return jsonResponse({ ok: false, error: "Web GUI is disabled (WEB_GUI=false)" }, 403);
@@ -926,16 +925,20 @@ export default {
       if (url.pathname === "/api/state/save") {
         try {
           const incomingSlots = Array.isArray(payload?.slots) ? payload.slots : [];
-          const sanitized = incomingSlots.map((item) => ({
-            enabled: Boolean(item?.enabled),
-            hostname: String(item?.hostname || "").trim(),
-            worker: String(item?.worker || "").trim(),
-            secret: String(item?.secret || "").trim(),
-            ip: String(item?.ip || "").trim(),
-            ipv6: String(item?.ipv6 || "").trim(),
-            ttl: TTL_ALLOWED.has(Number(item?.ttl)) ? Number(item.ttl) : 1,
-            proxied: Boolean(item?.proxied),
-          }));
+          const sanitized = incomingSlots.map((item) => {
+            const enableIpv6 = Boolean(item?.enableIpv6);
+            return {
+              enabled: Boolean(item?.enabled),
+              hostname: String(item?.hostname || "").trim(),
+              worker: String(item?.worker || "").trim(),
+              secret: String(item?.secret || "").trim(),
+              ip: String(item?.ip || "").trim(),
+              enableIpv6,
+              ipv6: enableIpv6 ? String(item?.ipv6 || "").trim() : "",
+              ttl: TTL_ALLOWED.has(Number(item?.ttl)) ? Number(item.ttl) : 1,
+              proxied: Boolean(item?.proxied),
+            };
+          });
           await kvPutJson(
             kv,
             KV_STATE_KEY,
@@ -951,7 +954,6 @@ export default {
       return jsonResponse({ ok: false, error: "Unknown endpoint" }, 404);
     }
 
-    // Standard DDNS update endpoint: breaks cleanly if secrets/zone are missing
     const reqCheck = assertRequiredSecrets(env, true);
     if (!reqCheck.ok) {
       return jsonResponse({ ok: false, error_code: reqCheck.code, error: reqCheck.error }, 500);
@@ -984,6 +986,8 @@ export default {
     const hostname = normalizeHostname(payload?.hostname);
     const customIp = String(payload?.ip || "").trim();
     const customIpv6 = String(payload?.ipv6 || "").trim();
+    // Only enable AAAA if enable_ipv6 is explicitly true (or a custom ipv6 was sent without enable_ipv6 === false)
+    const enableIpv6 = payload?.enable_ipv6 === true || (payload?.enable_ipv6 !== false && Boolean(customIpv6));
     const ttl = Number(payload?.ttl ?? 1);
     const requestedProxied = typeof payload?.proxied === "boolean" ? payload.proxied : null;
 
@@ -995,24 +999,24 @@ export default {
     }
 
     try {
-      const [externalIpv4, externalIpv6] = await Promise.all([
-        detectExternalIpv4(request).catch(() => null),
-        detectExternalIpv6(request).catch(() => null),
-      ]);
-
-      if (!externalIpv4 && !customIp && !externalIpv6 && !customIpv6 && action !== "check") {
-        throw new Error("Unable to detect external IPv4 or IPv6 address.");
-      }
+      const externalIpv4 = await detectExternalIpv4(request).catch(() => null);
+      const externalIpv6 = (enableIpv6 || action === "check")
+        ? await detectExternalIpv6(request).catch(() => null)
+        : null;
 
       if (customIp && !isValidIpv4(customIp)) {
         return jsonResponse({ ok: false, error_code: "INVALID_IP", error: "Invalid custom IPv4 address" }, 400);
       }
-      if (customIpv6 && !isValidIpv6(customIpv6)) {
+      if (enableIpv6 && customIpv6 && !isValidIpv6(customIpv6)) {
         return jsonResponse({ ok: false, error_code: "INVALID_IPV6", error: "Invalid custom IPv6 address" }, 400);
       }
 
       const targetIpv4 = customIp || externalIpv4 || null;
-      const targetIpv6 = customIpv6 || externalIpv6 || null;
+      const targetIpv6 = enableIpv6 ? (customIpv6 || externalIpv6 || null) : null;
+
+      if (!targetIpv4 && !targetIpv6 && action !== "check") {
+        throw new Error("Unable to detect external IP address.");
+      }
 
       if (action === "create") {
         return await createCloudflareRecords(
@@ -1021,6 +1025,7 @@ export default {
           hostname,
           targetIpv4,
           targetIpv6,
+          enableIpv6,
           ttl,
           requestedProxied
         );
@@ -1059,7 +1064,7 @@ export default {
               : "Unknown";
 
         const ipv4Match = !externalIpv4 || configuredIpv4 === externalIpv4;
-        const ipv6Match = !externalIpv6 || configuredIpv6 === externalIpv6;
+        const ipv6Match = !enableIpv6 || !externalIpv6 || configuredIpv6 === externalIpv6;
 
         return jsonResponse({
           ok: true,
@@ -1083,6 +1088,7 @@ export default {
         hostname,
         targetIpv4,
         targetIpv6,
+        enableIpv6,
         ttl,
         requestedProxied,
         action === "force_update"
