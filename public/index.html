@@ -104,7 +104,7 @@
     }
     .error-text { color: var(--danger); font-size: 12.5px; font-weight: 600; min-height: 18px; }
     .ok-text { color: var(--ok); font-size: 12.5px; font-weight: 600; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(275px, 1fr)); gap: 10px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(285px, 1fr)); gap: 10px; }
     .card {
       background: var(--card);
       border: 1px solid var(--border);
@@ -149,17 +149,21 @@
       line-height: 1.42;
       white-space: pre-wrap;
       word-break: break-word;
-      min-height: 124px;
+      min-height: 156px;
     }
-    .theme-toggle {
+    .theme-toggle, .proxy-toggle {
       display: inline-flex;
       align-items: center;
       gap: 6px;
       cursor: pointer;
       user-select: none;
-      font-size: 12.5px;
+      font-size: 12px;
       font-weight: 600;
       color: var(--muted);
+    }
+    .proxy-label-active {
+      color: var(--ok);
+      font-weight: 700;
     }
     .switch {
       position: relative;
@@ -336,7 +340,16 @@
     applyTheme(savedTheme === "light" ? "light" : "dark");
 
     function emptySlot() {
-      return { enabled: true, hostname: "", worker: getBaseUrl(), secret: "", ip: "", ttl: 1 };
+      return {
+        enabled: true,
+        hostname: "",
+        worker: getBaseUrl(),
+        secret: "",
+        ip: "",
+        ipv6: "",
+        ttl: 1,
+        proxied: false,
+      };
     }
 
     function normalizeWorkerUrl(raw, fallback = "") {
@@ -443,8 +456,6 @@
       return { status: res.status, ok: res.ok && data.ok !== false, data };
     }
 
-    // Clears token-bearing UI so an expired/revoked session doesn't leave stale
-    // credentials visible. Does NOT touch the worker base URL (that's not secret).
     function clearSensitiveUi() {
       currentUsername = "Admin";
       document.getElementById("userBadge").textContent = "";
@@ -593,7 +604,9 @@
             worker: String(s.worker || fallbackWorker),
             secret: String(s.secret || ""),
             ip: String(s.ip || ""),
+            ipv6: String(s.ipv6 || ""),
             ttl: Number(s.ttl) || 1,
+            proxied: Boolean(s.proxied),
           }))
         : [emptySlot()];
 
@@ -609,7 +622,9 @@
         worker: normalizeWorkerUrl(s.worker, fallbackWorker),
         secret: s.secret.trim(),
         ip: s.ip.trim(),
+        ipv6: (s.ipv6 || "").trim(),
         ttl: Number(s.ttl) || 1,
+        proxied: Boolean(s.proxied),
       }));
 
       const { ok, data } = await apiPost("/api/state/save", { slots }, true);
@@ -631,6 +646,14 @@
     function setStatusText(idx, text) {
       const el = document.getElementById(`status-${idx}`);
       if (el) el.textContent = text;
+    }
+
+    function updateProxySwitchLabel(idx, isProxied) {
+      const lbl = document.getElementById(`proxylabel-${idx}`);
+      if (lbl) {
+        lbl.textContent = isProxied ? "Proxied" : "DNS Only";
+        lbl.classList.toggle("proxy-label-active", Boolean(isProxied));
+      }
     }
 
     function startCheckCountdown(idx) {
@@ -678,7 +701,9 @@
             action,
             hostname,
             ip: slot.ip.trim(),
+            ipv6: (slot.ipv6 || "").trim(),
             ttl: Number(slot.ttl) || 1,
+            proxied: Boolean(slot.proxied),
           }),
         });
 
@@ -695,17 +720,27 @@
           const ipInput = document.getElementById(`ip-${idx}`);
           if (ipInput) ipInput.value = data.ip;
         }
+        if (!(slot.ipv6 || "").trim() && data.ipv6) {
+          slot.ipv6 = data.ipv6;
+          const ipv6Input = document.getElementById(`ipv6-${idx}`);
+          if (ipv6Input) ipv6Input.value = data.ipv6;
+        }
+
+        if (typeof data.proxied === "boolean") {
+          slot.proxied = data.proxied;
+          const pSwitch = document.getElementById(`proxy-${idx}`);
+          if (pSwitch) pSwitch.checked = data.proxied;
+          updateProxySwitchLabel(idx, data.proxied);
+        }
 
         const ttlDisplay = formatRecordTtl(data.ttl);
         const proxyDisplay = resolveProxyStatus(data);
 
         if (action === "check") {
-          // found_in_zone distinguishes "not managed by this Worker" from
-          // "hostname not resolving anywhere". The Worker now returns it.
           let scopeNote = "";
-          if (data.found_in_zone === false && data.configured_ip) {
+          if (data.found_in_zone === false && (data.configured_ip || data.configured_ipv6)) {
             scopeNote = " (not managed by this Worker's zone)";
-          } else if (data.found_in_zone === false && !data.configured_ip) {
+          } else if (data.found_in_zone === false && !data.configured_ip && !data.configured_ipv6) {
             scopeNote = " (not found anywhere)";
           }
           setStatusText(
@@ -713,8 +748,9 @@
             `[${nowStamp()}] Check Complete (${hostname})\n` +
             `Record Type         : ${data.record_type || "-"}\n` +
             `Proxy Status        : ${proxyDisplay}\n` +
-            `Configured DNS IP   : ${data.configured_ip || "None"}${scopeNote}\n` +
-            `Current External IP : ${data.external_ip || "-"}\n` +
+            `Configured IPv4     : ${data.configured_ip || "None"}${scopeNote}\n` +
+            `Configured IPv6     : ${data.configured_ipv6 || "None"}\n` +
+            `External IPv4 / v6  : ${data.external_ip || "-"} / ${data.external_ipv6 || "None"}\n` +
             `Record TTL          : ${ttlDisplay}\n` +
             `Result              : ${data.match ? "Match" : "Mismatch"} (no update)`
           );
@@ -723,9 +759,10 @@
           setStatusText(
             idx,
             `[${nowStamp()}] Create Hostname (${hostname})\n` +
-            `Record Type            : A\n` +
+            `Record Type            : ${data.record_type || "A + AAAA"}\n` +
             `Proxy Status           : ${proxyDisplay}\n` +
-            `Created IP             : ${data.ip || "-"}\n` +
+            `Created IPv4           : ${data.ip || "None"}\n` +
+            `Created IPv6           : ${data.ipv6 || "None"}\n` +
             `Record TTL             : ${ttlDisplay}\n` +
             `Status                 : Created on Cloudflare`
           );
@@ -735,10 +772,10 @@
           setStatusText(
             idx,
             `[${nowStamp()}] ${modeLabel} (${hostname})\n` +
-            `Record Type            : ${data.record_type || "A"}\n` +
+            `Record Type            : ${data.record_type || "A + AAAA"}\n` +
             `Proxy Status           : ${proxyDisplay}\n` +
-            `Previous Configured IP : ${data.previous_ip || "None"}\n` +
-            `New updated IP is      : ${data.ip || "-"}\n` +
+            `Previous IPv4 / v6     : ${data.previous_ip || "None"} / ${data.previous_ipv6 || "None"}\n` +
+            `New IPv4 / v6          : ${data.ip || "None"} / ${data.ipv6 || "None"}\n` +
             `Record TTL             : ${ttlDisplay}\n` +
             `Status                 : ${data.updated ? "Updated on Cloudflare" : "No update needed"}`
           );
@@ -809,12 +846,28 @@
             <input type="password" id="secret-${idx}" value="${escapeAttr(slot.secret)}" />
           </div>
           <div>
-            <label for="ip-${idx}">IP Address (Custom or Checked):</label>
-            <input type="text" id="ip-${idx}" placeholder="Leave blank for detected IP" value="${escapeAttr(slot.ip)}" />
+            <label for="ip-${idx}">IPv4 Address (A Record — Custom or Detected):</label>
+            <input type="text" id="ip-${idx}" placeholder="Leave blank for detected IPv4" value="${escapeAttr(slot.ip)}" />
           </div>
           <div>
-            <label for="ttl-${idx}">TTL:</label>
-            <select id="ttl-${idx}">${ttlOptionsHtml}</select>
+            <label for="ipv6-${idx}">IPv6 Address (AAAA Record — Custom or Detected):</label>
+            <input type="text" id="ipv6-${idx}" placeholder="Leave blank for detected IPv6" value="${escapeAttr(slot.ipv6 || "")}" />
+          </div>
+          <div class="row-inline">
+            <div style="flex:1;">
+              <label for="ttl-${idx}">TTL:</label>
+              <select id="ttl-${idx}">${ttlOptionsHtml}</select>
+            </div>
+            <div>
+              <label style="margin-bottom:4px;">Record Mode:</label>
+              <label class="proxy-toggle" for="proxy-${idx}" title="Toggle DNS Only or Proxied">
+                <span id="proxylabel-${idx}" class="${slot.proxied ? "proxy-label-active" : ""}">${slot.proxied ? "Proxied" : "DNS Only"}</span>
+                <span class="switch">
+                  <input type="checkbox" id="proxy-${idx}" ${slot.proxied ? "checked" : ""} />
+                  <span class="slider"></span>
+                </span>
+              </label>
+            </div>
           </div>
           <div class="btn-row">
             <button class="btn-primary act-btn" type="button" id="upd-${idx}">Update</button>
@@ -826,8 +879,8 @@
           <pre class="status-box" id="status-${idx}">[${nowStamp()}] Ready
 Record Type         : -
 Proxy Status        : -
-Configured DNS IP   : -
-Current External IP : -
+Configured IPv4     : -
+Configured IPv6     : -
 Record TTL          : -</pre>
         `;
 
@@ -839,7 +892,12 @@ Record TTL          : -</pre>
         bind(`worker-${idx}`, "input", (e) => { slots[idx].worker = e.target.value; });
         bind(`secret-${idx}`, "input", (e) => { slots[idx].secret = e.target.value; });
         bind(`ip-${idx}`, "input", (e) => { slots[idx].ip = e.target.value; });
+        bind(`ipv6-${idx}`, "input", (e) => { slots[idx].ipv6 = e.target.value; });
         bind(`ttl-${idx}`, "change", (e) => { slots[idx].ttl = Number(e.target.value) || 1; });
+        bind(`proxy-${idx}`, "change", (e) => {
+          slots[idx].proxied = Boolean(e.target.checked);
+          updateProxySwitchLabel(idx, slots[idx].proxied);
+        });
         bind(`showsec-${idx}`, "change", (e) => {
           document.getElementById(`secret-${idx}`).type = e.target.checked ? "text" : "password";
         });
@@ -879,9 +937,6 @@ Record TTL          : -</pre>
       renderGrid();
     });
 
-    // Real logout: revoke the token server-side (bumps sessionEpoch) before
-    // clearing local state. If the network call fails we still clear locally
-    // so the user isn't stuck logged in on this device.
     document.getElementById("logoutBtn").addEventListener("click", async () => {
       const btn = document.getElementById("logoutBtn");
       btn.disabled = true;
@@ -890,7 +945,6 @@ Record TTL          : -</pre>
           await apiPost("/api/logout", {}, true);
         }
       } catch (_) {
-        // Ignore — local clear below is the important part.
       } finally {
         sessionToken = "";
         sessionStorage.removeItem(SESSION_KEY);

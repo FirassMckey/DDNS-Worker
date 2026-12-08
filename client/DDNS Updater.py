@@ -27,8 +27,8 @@ MIN_UPDATERS = 1
 MAX_UPDATERS_LIMIT = 50
 INTERVAL_SECONDS = 3600  # 1 hour
 
-DEFAULT_WIN_W = 510
-DEFAULT_WIN_H = 625
+DEFAULT_WIN_W = 520
+DEFAULT_WIN_H = 685
 
 TTL_OPTIONS: list[tuple[str, int]] = [
     ("Auto", 1),
@@ -48,9 +48,14 @@ TTL_LABELS = [label for label, _ in TTL_OPTIONS]
 TTL_LABEL_TO_SECONDS = dict(TTL_OPTIONS)
 TTL_SECONDS_TO_LABEL = {seconds: label for label, seconds in TTL_OPTIONS}
 
-IP_ECHO_URLS = [
-    "https://api.ipify.org?format=json",
+IP4_ECHO_URLS = [
+    "https://api4.ipify.org?format=json",
     "https://ipv4.icanhazip.com",
+]
+
+IP6_ECHO_URLS = [
+    "https://api6.ipify.org?format=json",
+    "https://ipv6.icanhazip.com",
 ]
 
 
@@ -91,6 +96,13 @@ def validate_ipv4(ip_str: str) -> str:
     return str(addr)
 
 
+def validate_ipv6(ip_str: str) -> str:
+    addr = ipaddress.ip_address(ip_str.strip().strip("[]"))
+    if addr.version != 6:
+        raise ValueError(f"Invalid IPv6 address: {ip_str.strip()}")
+    return str(addr)
+
+
 def timestamp() -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S")
 
@@ -103,7 +115,6 @@ def format_remaining(seconds: int) -> str:
 
 
 def format_record_ttl(ttl_seconds: int | float | str | None) -> str:
-    """Formats only the actual DNS record TTL returned by the Worker (never the dropdown or a countdown)."""
     if ttl_seconds is None or ttl_seconds == "":
         return "-"
     if isinstance(ttl_seconds, str):
@@ -128,13 +139,7 @@ def format_record_ttl(ttl_seconds: int | float | str | None) -> str:
     return f"{secs}s"
 
 
-def format_proxy_status(proxied_flag: bool | None, external_ip: str | None, dns_ip: str | None) -> str:
-    # Only report what we can actually prove. The old fallback guessed
-    # "DNS Only" when public DNS matched the external IP, but that's not
-    # authoritative when the record is proxied with a matching origin IP.
-    # The Worker now returns proxied/proxy_status explicitly, so this
-    # fallback is only used when those fields are missing — and it no
-    # longer guesses.
+def format_proxy_status(proxied_flag: bool | None) -> str:
     if isinstance(proxied_flag, bool):
         return "Proxied" if proxied_flag else "DNS Only"
     return "Unknown"
@@ -161,7 +166,6 @@ SSL_CONTEXT = get_ssl_context()
 
 
 def _normalize_ttl_label(raw: object) -> str:
-    """Keep only labels that map to a known TTL option, else empty."""
     label = str(raw).strip()
     return label if label in TTL_LABEL_TO_SECONDS else ""
 
@@ -274,7 +278,9 @@ def load_all_parameters() -> tuple[int, list[dict]]:
                 "worker": sec.get("worker", "").strip(),
                 "secret": sec.get("secret", "").strip(),
                 "ip": sec.get("ip", "").strip(),
+                "ipv6": sec.get("ipv6", "").strip(),
                 "ttl": _normalize_ttl_label(sec.get("ttl", "")),
+                "proxied": sec.getboolean("proxied", fallback=False),
             })
         else:
             slots.append({
@@ -283,7 +289,9 @@ def load_all_parameters() -> tuple[int, list[dict]]:
                 "worker": "",
                 "secret": "",
                 "ip": "",
+                "ipv6": "",
                 "ttl": "",
+                "proxied": False,
             })
     return max_updaters, slots
 
@@ -301,7 +309,9 @@ def write_all_parameters(max_updaters: int, slots_data: list[dict]) -> None:
             "worker": str(item.get("worker", "")).strip(),
             "secret": str(item.get("secret", "")).strip(),
             "ip": str(item.get("ip", "")).strip(),
+            "ipv6": str(item.get("ipv6", "")).strip(),
             "ttl": _normalize_ttl_label(item.get("ttl", "")),
+            "proxied": "true" if item.get("proxied") else "false",
         }
     with open(INI_PATH, "w", encoding="utf-8") as f:
         config.write(f)
@@ -309,7 +319,7 @@ def write_all_parameters(max_updaters: int, slots_data: list[dict]) -> None:
 
 def get_external_ipv4() -> str:
     last_err = None
-    for url in IP_ECHO_URLS:
+    for url in IP4_ECHO_URLS:
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "ddns-multi-gui/1.0"})
             with urllib.request.urlopen(req, timeout=10, context=SSL_CONTEXT) as resp:
@@ -321,63 +331,17 @@ def get_external_ipv4() -> str:
     raise RuntimeError(f"Unable to get external IPv4: {last_err}")
 
 
-def _query_dns_answers(hostname: str, rr_type: str) -> list[dict]:
-    query = urllib.parse.urlencode({"name": hostname, "type": rr_type})
-    url = f"https://cloudflare-dns.com/dns-query?{query}"
-    req = urllib.request.Request(
-        url,
-        headers={
-            "Accept": "application/dns-json",
-            "User-Agent": "ddns-multi-gui/1.0",
-        },
-    )
-    with urllib.request.urlopen(req, timeout=10, context=SSL_CONTEXT) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    return data.get("Answer") or []
-
-
-def get_dns_record_info(hostname: str) -> dict:
-    a_answers = _query_dns_answers(hostname, "A")
-    aaaa_answers = _query_dns_answers(hostname, "AAAA")
-
-    dns_ipv4: str | None = None
-    for ans in a_answers:
-        if ans.get("type") != 1:
-            continue
+def get_external_ipv6() -> str | None:
+    for url in IP6_ECHO_URLS:
         try:
-            addr = ipaddress.ip_address((ans.get("data") or "").strip())
-        except ValueError:
+            req = urllib.request.Request(url, headers={"User-Agent": "ddns-multi-gui/1.0"})
+            with urllib.request.urlopen(req, timeout=6, context=SSL_CONTEXT) as resp:
+                raw = resp.read().decode("utf-8").strip()
+                ip_str = (json.loads(raw).get("ip") or "").strip() if raw.startswith("{") else raw
+                return validate_ipv6(ip_str)
+        except (urllib.error.URLError, TimeoutError, ValueError, json.JSONDecodeError):
             continue
-        if addr.version == 4:
-            dns_ipv4 = str(addr)
-            break
-
-    has_aaaa = False
-    for ans in aaaa_answers:
-        if ans.get("type") != 28:
-            continue
-        try:
-            addr = ipaddress.ip_address((ans.get("data") or "").strip())
-        except ValueError:
-            continue
-        if addr.version == 6:
-            has_aaaa = True
-            break
-
-    if dns_ipv4 and has_aaaa:
-        record_type = "A + AAAA"
-    elif dns_ipv4:
-        record_type = "A"
-    elif has_aaaa:
-        record_type = "AAAA"
-    else:
-        record_type = "None"
-
-    return {
-        "ipv4": dns_ipv4,
-        "has_aaaa": has_aaaa,
-        "record_type": record_type,
-    }
+    return None
 
 
 def _parse_worker_error(raw_body: str, status_code: int, fallback_reason: str) -> str:
@@ -406,7 +370,9 @@ def call_ddns_worker(
     action: str,
     hostname: str,
     target_ip: str = "",
+    target_ipv6: str = "",
     ttl_label: str = "",
+    proxied: bool = False,
 ) -> dict:
     worker_url = normalize_worker_url(worker_input)
     if not worker_url.startswith("https://"):
@@ -415,20 +381,18 @@ def call_ddns_worker(
         raise RuntimeError("Invalid DDNS secret")
 
     clean_ip = validate_ipv4(target_ip) if target_ip.strip() else ""
+    clean_ipv6 = validate_ipv6(target_ipv6) if target_ipv6.strip() else ""
     selected_label = ttl_label.strip()
-
     clean_hostname = hostname.strip().lower().rstrip(".")
 
     body_dict: dict[str, object] = {
         "action": action,
         "hostname": clean_hostname,
         "ip": clean_ip,
+        "ipv6": clean_ipv6,
+        "proxied": bool(proxied),
     }
 
-    # TTL is irrelevant for "check" — the Worker validates it up front even
-    # for check, so only send it for actions that actually write the record.
-    # For "check", omit it entirely (the Worker defaults to 1, which is
-    # allowed, but not sending it makes the intent explicit).
     if action != "check":
         if selected_label not in TTL_LABEL_TO_SECONDS:
             raise ValueError("Select a TTL value from the dropdown first.")
@@ -458,7 +422,6 @@ def call_ddns_worker(
 
 
 def _run_on_main(app: "HorizontalDdnsGuiApp", func) -> None:
-    """Run func immediately on the main thread, else schedule it via root.after."""
     if threading.current_thread() is threading.main_thread():
         func()
     else:
@@ -475,7 +438,9 @@ class UpdaterColumnUI:
         self.worker_var = tk.StringVar(value=initial["worker"])
         self.secret_var = tk.StringVar(value=initial["secret"])
         self.ip_var = tk.StringVar(value=initial.get("ip", ""))
+        self.ipv6_var = tk.StringVar(value=initial.get("ipv6", ""))
         self.ttl_var = tk.StringVar(value=initial.get("ttl", ""))
+        self.proxied_var = tk.BooleanVar(value=bool(initial.get("proxied", False)))
         self.show_secret_var = tk.BooleanVar(value=False)
 
         self.counter_active = False
@@ -488,8 +453,8 @@ class UpdaterColumnUI:
                 f"[{timestamp()}] Ready\n"
                 "Record Type         : -\n"
                 "Proxy Status        : -\n"
-                "Configured DNS IP   : -\n"
-                "Current External IP : -\n"
+                "Configured IPv4     : -\n"
+                "Configured IPv6     : -\n"
                 "Record TTL          : -"
             )
         )
@@ -521,26 +486,38 @@ class UpdaterColumnUI:
         self.secret_entry.grid(row=5, column=0, sticky=tk.EW, pady=(0, 4))
         attach_edit_context_menu(self.secret_entry)
 
-        ttk.Label(self.card, text="IP Address (Custom or Checked):").grid(row=6, column=0, sticky=tk.W, pady=(1, 1))
+        ttk.Label(self.card, text="IPv4 (A Record):").grid(row=6, column=0, sticky=tk.W, pady=(1, 1))
         self.ip_entry = ttk.Entry(self.card, textvariable=self.ip_var, width=28)
         self.ip_entry.grid(row=7, column=0, sticky=tk.EW, pady=(0, 4))
         attach_edit_context_menu(self.ip_entry)
 
-        ttl_row = ttk.Frame(self.card)
-        ttl_row.grid(row=8, column=0, sticky=tk.EW, pady=(0, 6))
-        ttl_row.columnconfigure(1, weight=1)
-        ttk.Label(ttl_row, text="TTL:").grid(row=0, column=0, sticky=tk.W, padx=(0, 6))
+        ttk.Label(self.card, text="IPv6 (AAAA Record):").grid(row=8, column=0, sticky=tk.W, pady=(1, 1))
+        self.ipv6_entry = ttk.Entry(self.card, textvariable=self.ipv6_var, width=28)
+        self.ipv6_entry.grid(row=9, column=0, sticky=tk.EW, pady=(0, 4))
+        attach_edit_context_menu(self.ipv6_entry)
+
+        ttl_proxy_row = ttk.Frame(self.card)
+        ttl_proxy_row.grid(row=10, column=0, sticky=tk.EW, pady=(0, 6))
+        ttl_proxy_row.columnconfigure(1, weight=1)
+        ttk.Label(ttl_proxy_row, text="TTL:").grid(row=0, column=0, sticky=tk.W, padx=(0, 6))
         self.ttl_combo = ttk.Combobox(
-            ttl_row,
+            ttl_proxy_row,
             textvariable=self.ttl_var,
             values=TTL_LABELS,
             state="readonly",
-            width=14,
+            width=11,
         )
-        self.ttl_combo.grid(row=0, column=1, sticky=tk.EW)
+        self.ttl_combo.grid(row=0, column=1, sticky=tk.EW, padx=(0, 6))
+
+        self.proxy_check = ttk.Checkbutton(
+            ttl_proxy_row,
+            text="Proxied",
+            variable=self.proxied_var,
+        )
+        self.proxy_check.grid(row=0, column=2, sticky=tk.E)
 
         btn_row = ttk.Frame(self.card)
-        btn_row.grid(row=9, column=0, sticky=tk.EW, pady=(0, 6))
+        btn_row.grid(row=11, column=0, sticky=tk.EW, pady=(0, 6))
         for col in range(3):
             btn_row.columnconfigure(col, weight=1)
 
@@ -570,15 +547,15 @@ class UpdaterColumnUI:
             text="Create Hostname",
             command=lambda: self.app.trigger_updater(self.index, "create"),
         )
-        self.create_btn.grid(row=10, column=0, sticky=tk.EW, pady=(0, 6))
+        self.create_btn.grid(row=12, column=0, sticky=tk.EW, pady=(0, 6))
 
         ttk.Label(
             self.card,
             textvariable=self.counter_var,
             font=("TkDefaultFont", 9, "bold"),
-        ).grid(row=11, column=0, sticky=tk.W, pady=(2, 4))
+        ).grid(row=13, column=0, sticky=tk.W, pady=(2, 4))
 
-        ttk.Separator(self.card, orient=tk.HORIZONTAL).grid(row=12, column=0, sticky=tk.EW, pady=(2, 5))
+        ttk.Separator(self.card, orient=tk.HORIZONTAL).grid(row=14, column=0, sticky=tk.EW, pady=(2, 5))
 
         self.status_label = ttk.Label(
             self.card,
@@ -587,7 +564,7 @@ class UpdaterColumnUI:
             anchor=tk.NW,
             wraplength=245,
         )
-        self.status_label.grid(row=13, column=0, sticky=tk.W)
+        self.status_label.grid(row=15, column=0, sticky=tk.W)
 
         self.apply_visibility()
 
@@ -620,12 +597,21 @@ class UpdaterColumnUI:
         self.check_btn.configure(state=state)
         self.create_btn.configure(state=state)
         self.ip_entry.configure(state=state)
+        self.ipv6_entry.configure(state=state)
+        self.proxy_check.configure(state=state)
         self.ttl_combo.configure(state="readonly" if enabled else tk.DISABLED)
 
     def set_ip_field_if_empty(self, ip_value: str) -> None:
         def apply() -> None:
             if not self.app.closing and not self.ip_var.get().strip():
                 self.ip_var.set(ip_value)
+
+        _run_on_main(self.app, apply)
+
+    def set_ipv6_field_if_empty(self, ipv6_value: str) -> None:
+        def apply() -> None:
+            if not self.app.closing and not self.ipv6_var.get().strip() and ipv6_value:
+                self.ipv6_var.set(ipv6_value)
 
         _run_on_main(self.app, apply)
 
@@ -643,7 +629,9 @@ class UpdaterColumnUI:
             "worker": normalize_worker_url(self.worker_var.get()),
             "secret": self.secret_var.get().strip(),
             "ip": self.ip_var.get().strip(),
+            "ipv6": self.ipv6_var.get().strip(),
             "ttl": _normalize_ttl_label(self.ttl_var.get()),
+            "proxied": bool(self.proxied_var.get()),
         }
 
 
@@ -789,7 +777,7 @@ class HorizontalDdnsGuiApp:
         if enabled_count <= 1:
             target_width = DEFAULT_WIN_W
         else:
-            col_width = 275
+            col_width = 285
             screen_w = self.root.winfo_screenwidth()
             max_w = max(DEFAULT_WIN_W, screen_w - 40)
             target_width = max(DEFAULT_WIN_W, min(max_w, enabled_count * col_width + 24))
@@ -819,7 +807,9 @@ class HorizontalDdnsGuiApp:
         worker = slot.worker_var.get().strip()
         secret = slot.secret_var.get().strip()
         custom_ip_input = slot.ip_var.get().strip()
+        custom_ipv6_input = slot.ipv6_var.get().strip()
         ttl_label = slot.ttl_var.get().strip()
+        proxied_flag = bool(slot.proxied_var.get())
 
         if not hostname:
             slot.set_status(f"[{timestamp()}] Error\nHostname is empty.")
@@ -833,9 +823,20 @@ class HorizontalDdnsGuiApp:
             start_counter = False
             try:
                 if action_mode == "check":
-                    result = call_ddns_worker(worker, secret, "check", hostname, custom_ip_input, ttl_label)
+                    result = call_ddns_worker(
+                        worker,
+                        secret,
+                        "check",
+                        hostname,
+                        custom_ip_input,
+                        custom_ipv6_input,
+                        ttl_label,
+                        proxied_flag,
+                    )
                     external_ip = str(result.get("external_ip") or "").strip()
+                    external_ipv6 = str(result.get("external_ipv6") or "").strip()
                     configured_ip = str(result.get("configured_ip") or "").strip() or "None"
+                    configured_ipv6 = str(result.get("configured_ipv6") or "").strip() or "None"
                     record_type = str(result.get("record_type") or "-")
                     proxy_status = str(result.get("proxy_status") or "-")
                     ttl_display = format_record_ttl(result.get("ttl"))
@@ -843,15 +844,14 @@ class HorizontalDdnsGuiApp:
 
                     if external_ip and external_ip != "-":
                         slot.set_ip_field_if_empty(external_ip)
+                    if external_ipv6 and external_ipv6 != "-":
+                        slot.set_ipv6_field_if_empty(external_ipv6)
 
-                    # found_in_zone is new in the hardened Worker: it tells us
-                    # whether the hostname exists in *this* Worker's zone, vs.
-                    # merely resolving via public DNS (e.g. managed elsewhere).
                     found_in_zone = result.get("found_in_zone")
                     scope_note = ""
-                    if found_in_zone is False and configured_ip != "None":
+                    if found_in_zone is False and (configured_ip != "None" or configured_ipv6 != "None"):
                         scope_note = " (not managed by this Worker's zone)"
-                    elif found_in_zone is False and configured_ip == "None":
+                    elif found_in_zone is False and configured_ip == "None" and configured_ipv6 == "None":
                         scope_note = " (not found anywhere)"
 
                     comparison = "Match" if is_match else "Mismatch"
@@ -859,28 +859,44 @@ class HorizontalDdnsGuiApp:
                         f"[{timestamp()}] Check Complete ({hostname})\n"
                         f"Record Type         : {record_type}\n"
                         f"Proxy Status        : {proxy_status}\n"
-                        f"Configured DNS IP   : {configured_ip}{scope_note}\n"
-                        f"Current External IP : {external_ip or '-'}\n"
+                        f"Configured IPv4     : {configured_ip}{scope_note}\n"
+                        f"Configured IPv6     : {configured_ipv6}\n"
+                        f"External IPv4 / v6  : {external_ip or '-'} / {external_ipv6 or 'None'}\n"
                         f"Record TTL          : {ttl_display}\n"
                         f"Result              : {comparison} (no update)"
                     )
                     return
 
                 desired_ip = validate_ipv4(custom_ip_input) if custom_ip_input else get_external_ipv4()
+                desired_ipv6 = validate_ipv6(custom_ipv6_input) if custom_ipv6_input else (get_external_ipv6() or "")
+
                 if not custom_ip_input:
                     slot.set_ip_field_if_empty(desired_ip)
+                if not custom_ipv6_input and desired_ipv6:
+                    slot.set_ipv6_field_if_empty(desired_ipv6)
 
-                result = call_ddns_worker(worker, secret, action_mode, hostname, desired_ip, ttl_label)
-                updated_ip = str(result.get("ip") or desired_ip).strip()
+                result = call_ddns_worker(
+                    worker,
+                    secret,
+                    action_mode,
+                    hostname,
+                    desired_ip,
+                    desired_ipv6,
+                    ttl_label,
+                    proxied_flag,
+                )
+                updated_ip = str(result.get("ip") or desired_ip or "").strip() or "None"
+                updated_ipv6 = str(result.get("ipv6") or desired_ipv6 or "").strip() or "None"
                 previous_ip = str(result.get("previous_ip") or "").strip() or "None"
+                previous_ipv6 = str(result.get("previous_ipv6") or "").strip() or "None"
                 did_update = bool(result.get("updated"))
                 did_create = bool(result.get("created"))
                 ttl_display = format_record_ttl(result.get("ttl"))
-                returned_type = str(result.get("record_type") or result.get("type") or "A")
+                returned_type = str(result.get("record_type") or result.get("type") or "A + AAAA")
                 returned_proxied = result.get("proxied") if isinstance(result.get("proxied"), bool) else None
                 displayed_proxy = str(
                     result.get("proxy_status")
-                    or format_proxy_status(returned_proxied, desired_ip, updated_ip)
+                    or format_proxy_status(returned_proxied)
                 )
 
                 if action_mode == "create":
@@ -890,7 +906,8 @@ class HorizontalDdnsGuiApp:
                         f"[{timestamp()}] Create Hostname ({hostname})\n"
                         f"Record Type            : {returned_type}\n"
                         f"Proxy Status           : {displayed_proxy}\n"
-                        f"Created IP             : {updated_ip}\n"
+                        f"Created IPv4           : {updated_ip}\n"
+                        f"Created IPv6           : {updated_ipv6}\n"
                         f"Record TTL             : {ttl_display}\n"
                         f"Status                 : {'Created on Cloudflare' if did_create else 'Not created'}"
                     )
@@ -904,8 +921,8 @@ class HorizontalDdnsGuiApp:
                     f"[{timestamp()}] {mode_label} ({hostname})\n"
                     f"Record Type            : {returned_type}\n"
                     f"Proxy Status           : {displayed_proxy}\n"
-                    f"Previous Configured IP : {previous_ip}\n"
-                    f"New updated IP is      : {updated_ip}\n"
+                    f"Previous IPv4 / v6     : {previous_ip} / {previous_ipv6}\n"
+                    f"New IPv4 / v6          : {updated_ip} / {updated_ipv6}\n"
                     f"Record TTL             : {ttl_display}\n"
                     f"Status                 : {'Updated on Cloudflare' if did_update else 'No update needed'}"
                 )

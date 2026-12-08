@@ -71,6 +71,38 @@ function isValidIpv4(ip) {
   });
 }
 
+function isValidIpv6(ip) {
+  if (typeof ip !== "string") return false;
+  const trimmed = ip.trim().replace(/^\[|\]$/g, "");
+  if (!trimmed || !trimmed.includes(":")) return false;
+  if (trimmed.includes(":::")) return false;
+
+  const doubleColonParts = trimmed.split("::");
+  if (doubleColonParts.length > 2) return false;
+
+  const expandGroup = (group) => {
+    if (group.includes(".")) {
+      return isValidIpv4(group) ? [group] : null;
+    }
+    if (!/^[0-9a-fA-F]{1,4}$/.test(group)) return null;
+    return [group.toLowerCase()];
+  };
+
+  if (doubleColonParts.length === 1) {
+    const groups = trimmed.split(":");
+    if (groups.length !== 8) return false;
+    return groups.every((g) => expandGroup(g) !== null);
+  }
+
+  const leftGroups = doubleColonParts[0] ? doubleColonParts[0].split(":") : [];
+  const rightGroups = doubleColonParts[1] ? doubleColonParts[1].split(":") : [];
+  const hasMappedIpv4 = rightGroups.some((g) => g.includes(".")) || leftGroups.some((g) => g.includes("."));
+  const maxGroups = hasMappedIpv4 ? 7 : 8;
+  if (leftGroups.length + rightGroups.length >= maxGroups) return false;
+
+  return [...leftGroups, ...rightGroups].every((g) => expandGroup(g) !== null);
+}
+
 function validateStrongPassword(pw) {
   if (typeof pw !== "string" || pw.length < 8) {
     return "Password must be at least 8 characters long.";
@@ -356,7 +388,7 @@ async function detectExternalIpv4(request) {
   const cfIp = (request.headers.get("CF-Connecting-IP") || "").trim();
   if (isValidIpv4(cfIp)) return cfIp;
 
-  const resp = await fetch("https://api.ipify.org?format=json", {
+  const resp = await fetch("https://api4.ipify.org?format=json", {
     headers: { "User-Agent": "ddns-worker/1.0" },
   });
   if (!resp.ok) {
@@ -367,6 +399,22 @@ async function detectExternalIpv4(request) {
     throw new Error("Detected IP is not a valid IPv4 address.");
   }
   return data.ip.trim();
+}
+
+async function detectExternalIpv6(request) {
+  const cfIp = (request.headers.get("CF-Connecting-IP") || "").trim();
+  if (isValidIpv6(cfIp)) return cfIp;
+
+  try {
+    const resp = await fetch("https://api6.ipify.org?format=json", {
+      headers: { "User-Agent": "ddns-worker/1.0" },
+    });
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    return isValidIpv6(data?.ip) ? data.ip.trim() : null;
+  } catch (_) {
+    return null;
+  }
 }
 
 async function queryDnsAnswers(hostname, rrType) {
@@ -395,29 +443,38 @@ async function getDnsInfo(hostname) {
     }
   }
 
-  const hasAaaa = aaaaAnswers.some((ans) => ans?.type === 28);
+  let ipv6 = null;
+  for (const ans of aaaaAnswers) {
+    if (ans?.type === 28 && isValidIpv6(ans?.data)) {
+      ipv6 = ans.data.trim();
+      break;
+    }
+  }
+
+  const hasA = Boolean(ipv4);
+  const hasAaaa = Boolean(ipv6) || aaaaAnswers.some((ans) => ans?.type === 28);
   let recordType = "None";
-  if (ipv4 && hasAaaa) recordType = "A + AAAA";
-  else if (ipv4) recordType = "A";
+  if (hasA && hasAaaa) recordType = "A + AAAA";
+  else if (hasA) recordType = "A";
   else if (hasAaaa) recordType = "AAAA";
 
-  return { ipv4, hasAaaa, recordType };
+  return { ipv4, ipv6, hasA, hasAaaa, recordType };
 }
 
-async function listExactARecords(apiToken, zoneId, hostname) {
+async function listExactRecordsByType(apiToken, zoneId, hostname, recordType) {
   const cleanHost = normalizeHostname(hostname);
   const headers = {
     Authorization: `Bearer ${apiToken}`,
     "Content-Type": "application/json",
   };
-  const listUrl = `https://api.cloudflare.com/client/v4/zones/${encodeURIComponent(zoneId)}/dns_records?type=A&name=${encodeURIComponent(cleanHost)}`;
+  const listUrl = `https://api.cloudflare.com/client/v4/zones/${encodeURIComponent(zoneId)}/dns_records?type=${encodeURIComponent(recordType)}&name=${encodeURIComponent(cleanHost)}`;
   const resp = await fetch(listUrl, { headers });
   const data = await resp.json();
   if (!resp.ok || !data?.success) {
     return {
       ok: false,
       errorResponse: jsonResponse(
-        { ok: false, error_code: "INVALID_API_TOKEN", error: data?.errors?.[0]?.message || "Failed to list DNS records." },
+        { ok: false, error_code: "INVALID_API_TOKEN", error: data?.errors?.[0]?.message || `Failed to list ${recordType} DNS records.` },
         400
       ),
     };
@@ -427,7 +484,7 @@ async function listExactARecords(apiToken, zoneId, hostname) {
     return {
       ok: false,
       errorResponse: jsonResponse(
-        { ok: false, error_code: "AMBIGUOUS_RECORD", error: `Multiple A records found for hostname "${cleanHost}"` },
+        { ok: false, error_code: "AMBIGUOUS_RECORD", error: `Multiple ${recordType} records found for hostname "${cleanHost}"` },
         400
       ),
     };
@@ -435,37 +492,34 @@ async function listExactARecords(apiToken, zoneId, hostname) {
   return { ok: true, record: results.length === 1 ? results[0] : null };
 }
 
-async function getAuthoritativeRecordMeta(apiToken, zoneId, hostname) {
-  const cleanHost = normalizeHostname(hostname);
-  const headers = {
-    Authorization: `Bearer ${apiToken}`,
-    "Content-Type": "application/json",
-  };
-  const listUrl = `https://api.cloudflare.com/client/v4/zones/${encodeURIComponent(zoneId)}/dns_records?type=A&name=${encodeURIComponent(cleanHost)}`;
-  const resp = await fetch(listUrl, { headers });
-  const data = await resp.json();
-  if (!resp.ok || !data?.success) {
-    return { ok: true, found: false, ttl: null, proxied: null };
-  }
-  const results = Array.isArray(data.result) ? data.result : [];
-  if (results.length > 1) {
-    return {
-      ok: false,
-      errorResponse: jsonResponse(
-        { ok: false, error_code: "AMBIGUOUS_RECORD", error: `Multiple A records found for hostname "${cleanHost}"` },
-        400
-      ),
-    };
-  }
-  const rec = results.length === 1 ? results[0] : null;
-  if (!rec) {
-    return { ok: true, found: false, ttl: null, proxied: false };
-  }
-  const proxied = Boolean(rec.proxied);
-  const actualTtl = proxied ? 1 : Number(rec.ttl);
+async function getAuthoritativeRecordsState(apiToken, zoneId, hostname) {
+  const [aRes, aaaaRes] = await Promise.all([
+    listExactRecordsByType(apiToken, zoneId, hostname, "A"),
+    listExactRecordsByType(apiToken, zoneId, hostname, "AAAA"),
+  ]);
+  if (!aRes.ok) return aRes;
+  if (!aaaaRes.ok) return aaaaRes;
+
+  const aRec = aRes.record;
+  const aaaaRec = aaaaRes.record;
+  const found = Boolean(aRec || aaaaRec);
+  const primaryRec = aRec || aaaaRec || null;
+  const proxied = primaryRec ? Boolean(primaryRec.proxied) : false;
+  const actualTtl = primaryRec ? (proxied ? 1 : Number(primaryRec.ttl)) : null;
+
+  let recordType = "None";
+  if (aRec && aaaaRec) recordType = "A + AAAA";
+  else if (aRec) recordType = "A";
+  else if (aaaaRec) recordType = "AAAA";
+
   return {
     ok: true,
-    found: true,
+    found,
+    aRecord: aRec,
+    aaaaRecord: aaaaRec,
+    recordType,
+    configuredIpv4: aRec?.content || null,
+    configuredIpv6: aaaaRec?.content || null,
     ttl: Number.isFinite(actualTtl) && actualTtl > 0 ? actualTtl : null,
     proxied,
   };
@@ -479,20 +533,125 @@ function normalizeStaticRecordTtl(recordTtl, requestedTtl, proxied) {
   return requestedTtl;
 }
 
-async function updateCloudflareRecord(apiToken, zoneId, hostname, targetIp, ttl) {
+async function upsertSingleRecord(apiToken, zoneId, hostname, recordType, content, ttl, proxied, existingRecord) {
   const cleanHost = normalizeHostname(hostname);
   const headers = {
     Authorization: `Bearer ${apiToken}`,
     "Content-Type": "application/json",
   };
+  const effectiveProxied = Boolean(proxied);
+  const effectiveTtl = effectiveProxied ? 1 : ttl;
+  const body = JSON.stringify({
+    type: recordType,
+    name: cleanHost,
+    content,
+    ttl: effectiveTtl,
+    proxied: effectiveProxied,
+  });
 
-  const lookup = await listExactARecords(apiToken, zoneId, cleanHost);
-  if (!lookup.ok) {
-    return lookup.errorResponse;
+  if (existingRecord) {
+    const targetUrl = `https://api.cloudflare.com/client/v4/zones/${encodeURIComponent(zoneId)}/dns_records/${encodeURIComponent(existingRecord.id)}`;
+    const resp = await fetch(targetUrl, { method: "PUT", headers, body });
+    const data = await resp.json();
+    if (!resp.ok || !data?.success) {
+      return {
+        ok: false,
+        error: data?.errors?.[0]?.message || `Failed to update ${recordType} DNS record.`,
+        code: "CF_UPDATE_FAILED",
+      };
+    }
+    return { ok: true, record: data.result, changed: true };
   }
 
-  const existing = lookup.record;
-  if (!existing) {
+  const createUrl = `https://api.cloudflare.com/client/v4/zones/${encodeURIComponent(zoneId)}/dns_records`;
+  const resp = await fetch(createUrl, { method: "POST", headers, body });
+  const data = await resp.json();
+  if (!resp.ok || !data?.success) {
+    return {
+      ok: false,
+      error: data?.errors?.[0]?.message || `Failed to create ${recordType} DNS record.`,
+      code: "CF_CREATE_FAILED",
+    };
+  }
+  return { ok: true, record: data.result, changed: true };
+}
+
+async function createCloudflareRecords(apiToken, zoneId, hostname, targetIpv4, targetIpv6, ttl, proxied) {
+  const cleanHost = normalizeHostname(hostname);
+  const state = await getAuthoritativeRecordsState(apiToken, zoneId, cleanHost);
+  if (!state.ok) return state.errorResponse;
+
+  if ((targetIpv4 && state.aRecord) || (targetIpv6 && state.aaaaRecord)) {
+    return jsonResponse(
+      {
+        ok: false,
+        error_code: "HOSTNAME_EXISTS",
+        error: `Hostname "${cleanHost}" already has a matching record`,
+      },
+      409
+    );
+  }
+
+  if (!targetIpv4 && !targetIpv6) {
+    return jsonResponse(
+      {
+        ok: false,
+        error_code: "NO_IP_AVAILABLE",
+        error: "No valid IPv4 or IPv6 address available to create DNS record",
+      },
+      400
+    );
+  }
+
+  const effectiveProxied = typeof proxied === "boolean" ? proxied : false;
+  const effectiveTtl = effectiveProxied ? 1 : ttl;
+
+  let createdA = null;
+  let createdAaaa = null;
+
+  if (targetIpv4) {
+    const resA = await upsertSingleRecord(apiToken, zoneId, cleanHost, "A", targetIpv4, effectiveTtl, effectiveProxied, null);
+    if (!resA.ok) {
+      return jsonResponse({ ok: false, error_code: resA.code, error: resA.error }, 400);
+    }
+    createdA = resA.record;
+  }
+
+  if (targetIpv6) {
+    const resAaaa = await upsertSingleRecord(apiToken, zoneId, cleanHost, "AAAA", targetIpv6, effectiveTtl, effectiveProxied, null);
+    if (!resAaaa.ok) {
+      return jsonResponse({ ok: false, error_code: resAaaa.code, error: resAaaa.error }, 400);
+    }
+    createdAaaa = resAaaa.record;
+  }
+
+  let recordType = "None";
+  if (createdA && createdAaaa) recordType = "A + AAAA";
+  else if (createdA) recordType = "A";
+  else if (createdAaaa) recordType = "AAAA";
+
+  const savedProxied = Boolean((createdA || createdAaaa)?.proxied ?? effectiveProxied);
+  const reportedTtl = normalizeStaticRecordTtl((createdA || createdAaaa)?.ttl, effectiveTtl, savedProxied);
+
+  return jsonResponse({
+    ok: true,
+    created: true,
+    hostname: cleanHost,
+    record_type: recordType,
+    ip: createdA?.content || targetIpv4 || null,
+    ipv6: createdAaaa?.content || targetIpv6 || null,
+    ttl: reportedTtl,
+    proxied: savedProxied,
+    proxy_status: savedProxied ? "Proxied" : "DNS Only",
+  });
+}
+
+async function updateCloudflareRecords(apiToken, zoneId, hostname, targetIpv4, targetIpv6, ttl, requestedProxied, forceUpdate) {
+  const cleanHost = normalizeHostname(hostname);
+  const state = await getAuthoritativeRecordsState(apiToken, zoneId, cleanHost);
+  if (!state.ok) return state.errorResponse;
+
+  if (!state.found) {
     return jsonResponse(
       {
         ok: false,
@@ -503,95 +662,83 @@ async function updateCloudflareRecord(apiToken, zoneId, hostname, targetIp, ttl)
     );
   }
 
-  const previousIp = existing?.content || null;
-  const proxied = typeof existing?.proxied === "boolean" ? existing.proxied : false;
-  const effectiveTtl = proxied ? 1 : ttl;
+  const targetProxied = typeof requestedProxied === "boolean" ? requestedProxied : Boolean(state.proxied);
+  const effectiveTtl = targetProxied ? 1 : ttl;
 
-  const body = JSON.stringify({
-    type: "A",
-    name: cleanHost,
-    content: targetIp,
-    ttl: effectiveTtl,
-    proxied,
-  });
+  const prevIpv4 = state.aRecord?.content || null;
+  const prevIpv6 = state.aaaaRecord?.content || null;
 
-  const targetUrl = `https://api.cloudflare.com/client/v4/zones/${encodeURIComponent(zoneId)}/dns_records/${encodeURIComponent(existing.id)}`;
-  const saveResp = await fetch(targetUrl, { method: "PUT", headers, body });
-  const saveData = await saveResp.json();
-  if (!saveResp.ok || !saveData?.success) {
-    return jsonResponse(
-      { ok: false, error_code: "CF_UPDATE_FAILED", error: saveData?.errors?.[0]?.message || "Failed to update DNS record." },
-      400
-    );
+  const finalIpv4 = targetIpv4 || prevIpv4;
+  const finalIpv6 = targetIpv6 || prevIpv6;
+
+  const aNeedsWrite = Boolean(finalIpv4) && (
+    forceUpdate ||
+    !state.aRecord ||
+    state.aRecord.content !== finalIpv4 ||
+    Boolean(state.aRecord.proxied) !== targetProxied ||
+    (!targetProxied && Number(state.aRecord.ttl) !== effectiveTtl)
+  );
+
+  const aaaaNeedsWrite = Boolean(finalIpv6) && (
+    forceUpdate ||
+    !state.aaaaRecord ||
+    state.aaaaRecord.content !== finalIpv6 ||
+    Boolean(state.aaaaRecord.proxied) !== targetProxied ||
+    (!targetProxied && Number(state.aaaaRecord.ttl) !== effectiveTtl)
+  );
+
+  if (!aNeedsWrite && !aaaaNeedsWrite) {
+    return jsonResponse({
+      ok: true,
+      updated: false,
+      hostname: cleanHost,
+      record_type: state.recordType,
+      proxied: Boolean(state.proxied),
+      proxy_status: state.proxied ? "Proxied" : "DNS Only",
+      previous_ip: prevIpv4,
+      previous_ipv6: prevIpv6,
+      ip: finalIpv4,
+      ipv6: finalIpv6,
+      ttl: state.ttl,
+    });
   }
 
-  const savedProxied = Boolean(saveData.result?.proxied);
-  const reportedTtl = normalizeStaticRecordTtl(saveData.result?.ttl, effectiveTtl, savedProxied);
+  let updatedA = state.aRecord;
+  let updatedAaaa = state.aaaaRecord;
+
+  if (aNeedsWrite && finalIpv4) {
+    const resA = await upsertSingleRecord(apiToken, zoneId, cleanHost, "A", finalIpv4, effectiveTtl, targetProxied, state.aRecord);
+    if (!resA.ok) {
+      return jsonResponse({ ok: false, error_code: resA.code, error: resA.error }, 400);
+    }
+    updatedA = resA.record;
+  }
+
+  if (aaaaNeedsWrite && finalIpv6) {
+    const resAaaa = await upsertSingleRecord(apiToken, zoneId, cleanHost, "AAAA", finalIpv6, effectiveTtl, targetProxied, state.aaaaRecord);
+    if (!resAaaa.ok) {
+      return jsonResponse({ ok: false, error_code: resAaaa.code, error: resAaaa.error }, 400);
+    }
+    updatedAaaa = resAaaa.record;
+  }
+
+  let recordType = "None";
+  if (updatedA && updatedAaaa) recordType = "A + AAAA";
+  else if (updatedA) recordType = "A";
+  else if (updatedAaaa) recordType = "AAAA";
+
+  const savedProxied = Boolean((updatedA || updatedAaaa)?.proxied ?? targetProxied);
+  const reportedTtl = normalizeStaticRecordTtl((updatedA || updatedAaaa)?.ttl, effectiveTtl, savedProxied);
 
   return jsonResponse({
     ok: true,
     updated: true,
     hostname: cleanHost,
-    record_type: "A",
-    previous_ip: previousIp,
-    ip: saveData.result?.content || targetIp,
-    ttl: reportedTtl,
-    proxied: savedProxied,
-    proxy_status: savedProxied ? "Proxied" : "DNS Only",
-  });
-}
-
-async function createCloudflareRecord(apiToken, zoneId, hostname, targetIp, ttl) {
-  const cleanHost = normalizeHostname(hostname);
-  const headers = {
-    Authorization: `Bearer ${apiToken}`,
-    "Content-Type": "application/json",
-  };
-
-  const lookup = await listExactARecords(apiToken, zoneId, cleanHost);
-  if (!lookup.ok) {
-    return lookup.errorResponse;
-  }
-
-  if (lookup.record) {
-    return jsonResponse(
-      {
-        ok: false,
-        error_code: "HOSTNAME_EXISTS",
-        error: `Hostname "${cleanHost}" already exists`,
-      },
-      409
-    );
-  }
-
-  const effectiveTtl = ttl;
-  const body = JSON.stringify({
-    type: "A",
-    name: cleanHost,
-    content: targetIp,
-    ttl: effectiveTtl,
-    proxied: false,
-  });
-
-  const createUrl = `https://api.cloudflare.com/client/v4/zones/${encodeURIComponent(zoneId)}/dns_records`;
-  const createResp = await fetch(createUrl, { method: "POST", headers, body });
-  const createData = await createResp.json();
-  if (!createResp.ok || !createData?.success) {
-    return jsonResponse(
-      { ok: false, error_code: "CF_CREATE_FAILED", error: createData?.errors?.[0]?.message || "Failed to create DNS record." },
-      400
-    );
-  }
-
-  const savedProxied = Boolean(createData.result?.proxied);
-  const reportedTtl = normalizeStaticRecordTtl(createData.result?.ttl, effectiveTtl, savedProxied);
-  const createdIp = createData.result?.content || targetIp;
-
-  return jsonResponse({
-    ok: true,
-    created: true,
-    hostname: cleanHost,
-    ip: createdIp,
+    record_type: recordType,
+    previous_ip: prevIpv4,
+    previous_ipv6: prevIpv6,
+    ip: updatedA?.content || finalIpv4 || null,
+    ipv6: updatedAaaa?.content || finalIpv6 || null,
     ttl: reportedTtl,
     proxied: savedProxied,
     proxy_status: savedProxied ? "Proxied" : "DNS Only",
@@ -697,6 +844,10 @@ export default {
         return jsonResponse({ ok: false, error: "Unauthorized" }, 401);
       }
 
+      if (url.pathname === "/api/logout") {
+        return jsonResponse({ ok: true });
+      }
+
       if (url.pathname === "/api/change-password" || url.pathname === "/api/settings/credentials") {
         try {
           const nextUsername =
@@ -781,7 +932,9 @@ export default {
             worker: String(item?.worker || "").trim(),
             secret: String(item?.secret || "").trim(),
             ip: String(item?.ip || "").trim(),
+            ipv6: String(item?.ipv6 || "").trim(),
             ttl: TTL_ALLOWED.has(Number(item?.ttl)) ? Number(item.ttl) : 1,
+            proxied: Boolean(item?.proxied),
           }));
           await kvPutJson(
             kv,
@@ -830,7 +983,9 @@ export default {
     const action = String(payload?.action || "update").trim();
     const hostname = normalizeHostname(payload?.hostname);
     const customIp = String(payload?.ip || "").trim();
+    const customIpv6 = String(payload?.ipv6 || "").trim();
     const ttl = Number(payload?.ttl ?? 1);
+    const requestedProxied = typeof payload?.proxied === "boolean" ? payload.proxied : null;
 
     if (!hostname) {
       return jsonResponse({ ok: false, error_code: "MISSING_HOSTNAME", error: "Hostname is required" }, 400);
@@ -840,27 +995,51 @@ export default {
     }
 
     try {
-      const externalIp = await detectExternalIpv4(request);
+      const [externalIpv4, externalIpv6] = await Promise.all([
+        detectExternalIpv4(request).catch(() => null),
+        detectExternalIpv6(request).catch(() => null),
+      ]);
+
+      if (!externalIpv4 && !customIp && !externalIpv6 && !customIpv6 && action !== "check") {
+        throw new Error("Unable to detect external IPv4 or IPv6 address.");
+      }
+
+      if (customIp && !isValidIpv4(customIp)) {
+        return jsonResponse({ ok: false, error_code: "INVALID_IP", error: "Invalid custom IPv4 address" }, 400);
+      }
+      if (customIpv6 && !isValidIpv6(customIpv6)) {
+        return jsonResponse({ ok: false, error_code: "INVALID_IPV6", error: "Invalid custom IPv6 address" }, 400);
+      }
+
+      const targetIpv4 = customIp || externalIpv4 || null;
+      const targetIpv6 = customIpv6 || externalIpv6 || null;
 
       if (action === "create") {
-        let targetIp = externalIp;
-        if (customIp) {
-          if (!isValidIpv4(customIp)) {
-            return jsonResponse({ ok: false, error_code: "INVALID_IP", error: "Invalid custom IPv4 address" }, 400);
-          }
-          targetIp = customIp;
-        }
-        return await createCloudflareRecord(reqCheck.apiToken, reqCheck.zoneId, hostname, targetIp, ttl);
+        return await createCloudflareRecords(
+          reqCheck.apiToken,
+          reqCheck.zoneId,
+          hostname,
+          targetIpv4,
+          targetIpv6,
+          ttl,
+          requestedProxied
+        );
       }
 
-      const dnsInfo = await getDnsInfo(hostname);
-      const recordMeta = await getAuthoritativeRecordMeta(reqCheck.apiToken, reqCheck.zoneId, hostname);
-      if (!recordMeta.ok) {
-        return recordMeta.errorResponse;
+      const [dnsInfo, recState] = await Promise.all([
+        getDnsInfo(hostname),
+        getAuthoritativeRecordsState(reqCheck.apiToken, reqCheck.zoneId, hostname),
+      ]);
+      if (!recState.ok) {
+        return recState.errorResponse;
       }
+
+      const configuredIpv4 = recState.configuredIpv4 || dnsInfo.ipv4 || null;
+      const configuredIpv6 = recState.configuredIpv6 || dnsInfo.ipv6 || null;
+      const effectiveRecordType = recState.found ? recState.recordType : dnsInfo.recordType;
 
       if (action === "check") {
-        if (!recordMeta.found && !dnsInfo.ipv4) {
+        if (!recState.found && !dnsInfo.ipv4 && !dnsInfo.ipv6) {
           return jsonResponse(
             {
               ok: false,
@@ -870,58 +1049,44 @@ export default {
             404
           );
         }
-      }
 
-      const proxiedFlag = typeof recordMeta.proxied === "boolean" ? recordMeta.proxied : null;
-      const proxyStatus =
-        proxiedFlag === true
-          ? "Proxied"
-          : proxiedFlag === false
-            ? "DNS Only"
-            : dnsInfo.ipv4 && dnsInfo.ipv4 === externalIp
+        const proxiedFlag = typeof recState.proxied === "boolean" ? recState.proxied : null;
+        const proxyStatus =
+          proxiedFlag === true
+            ? "Proxied"
+            : proxiedFlag === false
               ? "DNS Only"
-              : dnsInfo.ipv4
-                ? "Proxied / Unknown"
-                : "Unknown";
-      const actualRecordTtl = recordMeta.ttl;
+              : "Unknown";
 
-      if (action === "check") {
+        const ipv4Match = !externalIpv4 || configuredIpv4 === externalIpv4;
+        const ipv6Match = !externalIpv6 || configuredIpv6 === externalIpv6;
+
         return jsonResponse({
           ok: true,
           hostname,
-          record_type: dnsInfo.recordType,
+          record_type: effectiveRecordType,
           proxied: proxiedFlag,
           proxy_status: proxyStatus,
-          configured_ip: dnsInfo.ipv4,
-          external_ip: externalIp,
-          ttl: actualRecordTtl,
-          match: dnsInfo.ipv4 === externalIp,
+          configured_ip: configuredIpv4,
+          configured_ipv6: configuredIpv6,
+          external_ip: externalIpv4,
+          external_ipv6: externalIpv6,
+          ttl: recState.ttl,
+          found_in_zone: recState.found,
+          match: Boolean(ipv4Match && ipv6Match && (configuredIpv4 || configuredIpv6)),
         });
       }
 
-      let targetIp = externalIp;
-      if (customIp) {
-        if (!isValidIpv4(customIp)) {
-          return jsonResponse({ ok: false, error_code: "INVALID_IP", error: "Invalid custom IPv4 address" }, 400);
-        }
-        targetIp = customIp;
-      }
-
-      if (action !== "force_update" && dnsInfo.ipv4 === targetIp) {
-        return jsonResponse({
-          ok: true,
-          updated: false,
-          hostname,
-          record_type: dnsInfo.recordType,
-          proxied: proxiedFlag,
-          proxy_status: proxyStatus,
-          previous_ip: dnsInfo.ipv4,
-          ip: targetIp,
-          ttl: actualRecordTtl,
-        });
-      }
-
-      return await updateCloudflareRecord(reqCheck.apiToken, reqCheck.zoneId, hostname, targetIp, ttl);
+      return await updateCloudflareRecords(
+        reqCheck.apiToken,
+        reqCheck.zoneId,
+        hostname,
+        targetIpv4,
+        targetIpv6,
+        ttl,
+        requestedProxied,
+        action === "force_update"
+      );
     } catch (err) {
       return jsonResponse({ ok: false, error_code: "INTERNAL_ERROR", error: err?.message || "Unexpected error" }, 500);
     }
