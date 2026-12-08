@@ -28,6 +28,9 @@ INTERVAL_SECONDS = 3600  # 1 hour
 
 DEFAULT_WIN_W = 520
 DEFAULT_WIN_H = 660
+CF_ORANGE = "#f6821f"
+CF_ORANGE_DARK = "#d96b0f"
+SWITCH_OFF_BG = "#475569"
 
 TTL_OPTIONS: list[tuple[str, int]] = [
     ("Auto", 1),
@@ -255,6 +258,63 @@ def attach_edit_context_menu(widget: tk.Entry) -> None:
     widget.bind("<Button-2>", show_menu, add="+")
 
 
+class ProxySwitchWidget(tk.Frame):
+    """Toggle switch that turns Cloudflare orange (#f6821f) when Proxied is enabled."""
+
+    def __init__(self, parent: tk.Misc, variable: tk.BooleanVar, command=None) -> None:
+        super().__init__(parent)
+        self.variable = variable
+        self.command = command
+        self._disabled = False
+
+        self.label_var = tk.StringVar()
+        self.label = tk.Label(self, textvariable=self.label_var, font=("TkDefaultFont", 9, "bold"))
+        self.label.pack(side=tk.LEFT, padx=(0, 5))
+
+        self.canvas = tk.Canvas(
+            self,
+            width=38,
+            height=20,
+            highlightthickness=0,
+            bd=0,
+            cursor="hand2",
+        )
+        self.canvas.pack(side=tk.LEFT)
+        self.canvas.bind("<Button-1>", self._on_click)
+
+        self._trace_id = self.variable.trace_add("write", lambda *_: self._redraw())
+        self._redraw()
+
+    def _on_click(self, _event=None) -> None:
+        if self._disabled:
+            return
+        next_val = not bool(self.variable.get())
+        self.variable.set(next_val)
+        self._redraw()
+        if callable(self.command):
+            self.command()
+
+    def set_enabled(self, enabled: bool) -> None:
+        self._disabled = not bool(enabled)
+        self.canvas.configure(cursor=("hand2" if enabled else "arrow"))
+
+    def _redraw(self) -> None:
+        is_proxied = bool(self.variable.get())
+        self.label_var.set("Proxied" if is_proxied else "DNS Only")
+        self.label.configure(fg=(CF_ORANGE if is_proxied else "#64748b"))
+
+        track_color = CF_ORANGE if is_proxied else SWITCH_OFF_BG
+        self.canvas.delete("all")
+        r = 9
+        x0, y0, x1, y1 = 1, 1, 37, 19
+        self.canvas.create_oval(x0, y0, x0 + 2 * r, y1, fill=track_color, outline=track_color)
+        self.canvas.create_oval(x1 - 2 * r, y0, x1, y1, fill=track_color, outline=track_color)
+        self.canvas.create_rectangle(x0 + r, y0, x1 - r, y1, fill=track_color, outline=track_color)
+
+        knob_x = (x1 - r - 6) if is_proxied else (x0 + r - 6)
+        self.canvas.create_oval(knob_x, 3, knob_x + 14, 17, fill="#ffffff", outline="#ffffff")
+
+
 def load_all_parameters() -> tuple[int, list[dict]]:
     config = configparser.ConfigParser()
     ini_exists = os.path.exists(INI_PATH)
@@ -461,8 +521,8 @@ class UpdaterColumnUI:
                 f"[{timestamp()}] Ready\n"
                 "Record Type         : -\n"
                 "Proxy Status        : -\n"
-                "Configured IPv4     : -\n"
-                "Configured IPv6     : -\n"
+                "Configured DNS IP   : -\n"
+                "Current External IP : -\n"
                 "Record TTL          : -"
             )
         )
@@ -524,16 +584,12 @@ class UpdaterColumnUI:
             textvariable=self.ttl_var,
             values=TTL_LABELS,
             state="readonly",
-            width=11,
+            width=10,
         )
         self.ttl_combo.grid(row=0, column=1, sticky=tk.EW, padx=(0, 6))
 
-        self.proxy_check = ttk.Checkbutton(
-            ttl_proxy_row,
-            text="Proxied",
-            variable=self.proxied_var,
-        )
-        self.proxy_check.grid(row=0, column=2, sticky=tk.E)
+        self.proxy_switch = ProxySwitchWidget(ttl_proxy_row, variable=self.proxied_var)
+        self.proxy_switch.grid(row=0, column=2, sticky=tk.E)
 
         btn_row = ttk.Frame(self.card)
         btn_row.grid(row=11, column=0, sticky=tk.EW, pady=(0, 6))
@@ -631,8 +687,32 @@ class UpdaterColumnUI:
         self.create_btn.configure(state=state)
         self.ip_entry.configure(state=state)
         self.ipv6_entry.configure(state=state)
-        self.proxy_check.configure(state=state)
+        self.proxy_switch.set_enabled(enabled)
         self.ttl_combo.configure(state="readonly" if enabled else tk.DISABLED)
+
+    def sync_controls_from_result(self, result: dict) -> None:
+        def apply() -> None:
+            if self.app.closing or not isinstance(result, dict):
+                return
+            proxied_val = result.get("proxied")
+            if isinstance(proxied_val, bool):
+                self.proxied_var.set(proxied_val)
+
+            raw_ttl = result.get("ttl")
+            ttl_label = ""
+            if raw_ttl is not None and raw_ttl != "":
+                try:
+                    ttl_num = int(float(raw_ttl))
+                    if ttl_num in TTL_SECONDS_TO_LABEL:
+                        ttl_label = TTL_SECONDS_TO_LABEL[ttl_num]
+                except (ValueError, TypeError):
+                    pass
+            if not ttl_label and bool(self.proxied_var.get()):
+                ttl_label = "Auto"
+            if ttl_label:
+                self.ttl_var.set(ttl_label)
+
+        _run_on_main(self.app, apply)
 
     def set_ip_field_if_empty(self, ip_value: str) -> None:
         def apply() -> None:
@@ -881,7 +961,7 @@ class HorizontalDdnsGuiApp:
                     external_ipv6 = str(result.get("external_ipv6") or "").strip()
                     configured_ip = str(result.get("configured_ip") or "").strip() or "None"
                     configured_ipv6 = str(result.get("configured_ipv6") or "").strip() or "None"
-                    record_type = str(result.get("record_type") or "-")
+                    record_type = str(result.get("record_type") or ("A" if not ipv6_enabled else "-"))
                     proxy_status = str(result.get("proxy_status") or "-")
                     ttl_display = format_record_ttl(result.get("ttl"))
                     is_match = bool(result.get("match"))
@@ -891,24 +971,37 @@ class HorizontalDdnsGuiApp:
                     if ipv6_enabled and external_ipv6 and external_ipv6 != "-":
                         slot.set_ipv6_field_if_empty(external_ipv6)
 
+                    slot.sync_controls_from_result(result)
+
                     found_in_zone = result.get("found_in_zone")
                     scope_note = ""
-                    if found_in_zone is False and (configured_ip != "None" or configured_ipv6 != "None"):
+                    if found_in_zone is False and (configured_ip != "None" or (ipv6_enabled and configured_ipv6 != "None")):
                         scope_note = " (not managed by this Worker's zone)"
-                    elif found_in_zone is False and configured_ip == "None" and configured_ipv6 == "None":
+                    elif found_in_zone is False and configured_ip == "None" and (not ipv6_enabled or configured_ipv6 == "None"):
                         scope_note = " (not found anywhere)"
 
                     comparison = "Match" if is_match else "Mismatch"
-                    slot.set_status(
-                        f"[{timestamp()}] Check Complete ({hostname})\n"
-                        f"Record Type         : {record_type}\n"
-                        f"Proxy Status        : {proxy_status}\n"
-                        f"Configured IPv4     : {configured_ip}{scope_note}\n"
-                        f"Configured IPv6     : {configured_ipv6}\n"
-                        f"External IPv4 / v6  : {external_ip or '-'} / {external_ipv6 or 'None'}\n"
-                        f"Record TTL          : {ttl_display}\n"
-                        f"Result              : {comparison} (no update)"
-                    )
+                    if ipv6_enabled:
+                        slot.set_status(
+                            f"[{timestamp()}] Check Complete ({hostname})\n"
+                            f"Record Type         : {record_type}\n"
+                            f"Proxy Status        : {proxy_status}\n"
+                            f"Configured IPv4     : {configured_ip}{scope_note}\n"
+                            f"Configured IPv6     : {configured_ipv6}\n"
+                            f"External IPv4 / v6  : {external_ip or '-'} / {external_ipv6 or 'None'}\n"
+                            f"Record TTL          : {ttl_display}\n"
+                            f"Result              : {comparison} (no update)"
+                        )
+                    else:
+                        slot.set_status(
+                            f"[{timestamp()}] Check Complete ({hostname})\n"
+                            f"Record Type         : {record_type}\n"
+                            f"Proxy Status        : {proxy_status}\n"
+                            f"Configured DNS IP   : {configured_ip}{scope_note}\n"
+                            f"Current External IP : {external_ip or '-'}\n"
+                            f"Record TTL          : {ttl_display}\n"
+                            f"Result              : {comparison} (no update)"
+                        )
                     return
 
                 desired_ip = validate_ipv4(custom_ip_input) if custom_ip_input else get_external_ipv4()
@@ -932,6 +1025,8 @@ class HorizontalDdnsGuiApp:
                     ttl_label,
                     proxied_flag,
                 )
+                slot.sync_controls_from_result(result)
+
                 updated_ip = str(result.get("ip") or desired_ip or "").strip() or "None"
                 updated_ipv6 = (str(result.get("ipv6") or desired_ipv6 or "").strip() or "None") if ipv6_enabled else "Disabled"
                 previous_ip = str(result.get("previous_ip") or "").strip() or "None"
@@ -949,30 +1044,51 @@ class HorizontalDdnsGuiApp:
                 if action_mode == "create":
                     if did_create:
                         start_counter = True
-                    slot.set_status(
-                        f"[{timestamp()}] Create Hostname ({hostname})\n"
-                        f"Record Type            : {returned_type}\n"
-                        f"Proxy Status           : {displayed_proxy}\n"
-                        f"Created IPv4           : {updated_ip}\n"
-                        f"Created IPv6           : {updated_ipv6}\n"
-                        f"Record TTL             : {ttl_display}\n"
-                        f"Status                 : {'Created on Cloudflare' if did_create else 'Not created'}"
-                    )
+                    if ipv6_enabled:
+                        slot.set_status(
+                            f"[{timestamp()}] Create Hostname ({hostname})\n"
+                            f"Record Type            : {returned_type}\n"
+                            f"Proxy Status           : {displayed_proxy}\n"
+                            f"Created IPv4           : {updated_ip}\n"
+                            f"Created IPv6           : {updated_ipv6}\n"
+                            f"Record TTL             : {ttl_display}\n"
+                            f"Status                 : {'Created on Cloudflare' if did_create else 'Not created'}"
+                        )
+                    else:
+                        slot.set_status(
+                            f"[{timestamp()}] Create Hostname ({hostname})\n"
+                            f"Record Type            : {returned_type}\n"
+                            f"Proxy Status           : {displayed_proxy}\n"
+                            f"Created IP             : {updated_ip}\n"
+                            f"Record TTL             : {ttl_display}\n"
+                            f"Status                 : {'Created on Cloudflare' if did_create else 'Not created'}"
+                        )
                     return
 
                 mode_label = "Force Update" if action_mode == "force_update" else "IP Update"
                 if action_mode == "force_update" or did_update:
                     start_counter = True
 
-                slot.set_status(
-                    f"[{timestamp()}] {mode_label} ({hostname})\n"
-                    f"Record Type            : {returned_type}\n"
-                    f"Proxy Status           : {displayed_proxy}\n"
-                    f"Previous IPv4 / v6     : {previous_ip} / {previous_ipv6}\n"
-                    f"New IPv4 / v6          : {updated_ip} / {updated_ipv6}\n"
-                    f"Record TTL             : {ttl_display}\n"
-                    f"Status                 : {'Updated on Cloudflare' if did_update else 'No update needed'}"
-                )
+                if ipv6_enabled:
+                    slot.set_status(
+                        f"[{timestamp()}] {mode_label} ({hostname})\n"
+                        f"Record Type            : {returned_type}\n"
+                        f"Proxy Status           : {displayed_proxy}\n"
+                        f"Previous IPv4 / v6     : {previous_ip} / {previous_ipv6}\n"
+                        f"New IPv4 / v6          : {updated_ip} / {updated_ipv6}\n"
+                        f"Record TTL             : {ttl_display}\n"
+                        f"Status                 : {'Updated on Cloudflare' if did_update else 'No update needed'}"
+                    )
+                else:
+                    slot.set_status(
+                        f"[{timestamp()}] {mode_label} ({hostname})\n"
+                        f"Record Type            : {returned_type}\n"
+                        f"Proxy Status           : {displayed_proxy}\n"
+                        f"Previous Configured IP : {previous_ip}\n"
+                        f"New updated IP is      : {updated_ip}\n"
+                        f"Record TTL             : {ttl_display}\n"
+                        f"Status                 : {'Updated on Cloudflare' if did_update else 'No update needed'}"
+                    )
             except Exception as exc:
                 slot.set_status(f"[{timestamp()}] Error ({hostname})\nDetails : {exc}")
             finally:

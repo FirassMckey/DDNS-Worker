@@ -13,6 +13,7 @@
       --border: #233149;
       --accent: #3b82f6;
       --accent-hover: #2563eb;
+      --cf-orange: #f6821f;
       --secondary: #1b2740;
       --secondary-hover: #243356;
       --danger: #ef4444;
@@ -30,6 +31,7 @@
       --border: #d7dee8;
       --accent: #2563eb;
       --accent-hover: #1d4ed8;
+      --cf-orange: #f6821f;
       --secondary: #eef2f6;
       --secondary-hover: #e2e8f0;
       --danger: #b91c1c;
@@ -159,7 +161,7 @@
       line-height: 1.42;
       white-space: pre-wrap;
       word-break: break-word;
-      min-height: 156px;
+      min-height: 140px;
     }
     .theme-toggle, .proxy-toggle {
       display: inline-flex;
@@ -172,7 +174,7 @@
       color: var(--muted);
     }
     .proxy-label-active {
-      color: var(--ok);
+      color: var(--cf-orange);
       font-weight: 700;
     }
     .switch {
@@ -198,11 +200,12 @@
       width: 14px;
       left: 3px;
       top: 3px;
-      background: var(--text);
+      background: #ffffff;
       border-radius: 50%;
       transition: transform 0.2s;
     }
     .switch input:checked + .slider { background: var(--accent); }
+    .switch.proxy-switch input:checked + .slider { background: var(--cf-orange); }
     .switch input:checked + .slider::before { transform: translateX(18px); }
     .modal-backdrop {
       position: fixed;
@@ -335,6 +338,7 @@
       ["15 min", 900], ["30 min", 1800], ["1 hr", 3600], ["2 hr", 7200],
       ["5 hr", 18000], ["12 hr", 43200], ["1 day", 86400],
     ];
+    const TTL_SECONDS_SET = new Set(TTL_CHOICES.map(([, s]) => s));
 
     let sessionToken = sessionStorage.getItem(SESSION_KEY) || "";
     let currentUsername = "Admin";
@@ -672,6 +676,26 @@
       }
     }
 
+    function syncControlsFromRecord(idx, data) {
+      if (!data || typeof data !== "object") return;
+      if (typeof data.proxied === "boolean") {
+        slots[idx].proxied = data.proxied;
+        const pSwitch = document.getElementById(`proxy-${idx}`);
+        if (pSwitch) pSwitch.checked = data.proxied;
+        updateProxySwitchLabel(idx, data.proxied);
+      }
+      const ttlNum = Number(data.ttl);
+      if (Number.isFinite(ttlNum) && TTL_SECONDS_SET.has(ttlNum)) {
+        slots[idx].ttl = ttlNum;
+        const ttlSel = document.getElementById(`ttl-${idx}`);
+        if (ttlSel) ttlSel.value = String(ttlNum);
+      } else if (Boolean(slots[idx].proxied)) {
+        slots[idx].ttl = 1;
+        const ttlSel = document.getElementById(`ttl-${idx}`);
+        if (ttlSel) ttlSel.value = "1";
+      }
+    }
+
     function toggleIpv6Field(idx, enabled) {
       const wrap = document.getElementById(`ipv6wrap-${idx}`);
       if (wrap) {
@@ -751,59 +775,93 @@
           if (ipv6Input) ipv6Input.value = data.ipv6;
         }
 
-        if (typeof data.proxied === "boolean") {
-          slot.proxied = data.proxied;
-          const pSwitch = document.getElementById(`proxy-${idx}`);
-          if (pSwitch) pSwitch.checked = data.proxied;
-          updateProxySwitchLabel(idx, data.proxied);
-        }
+        syncControlsFromRecord(idx, data);
 
         const ttlDisplay = formatRecordTtl(data.ttl);
         const proxyDisplay = resolveProxyStatus(data);
 
         if (action === "check") {
           let scopeNote = "";
-          if (data.found_in_zone === false && (data.configured_ip || data.configured_ipv6)) {
+          if (data.found_in_zone === false && (data.configured_ip || (ipv6Enabled && data.configured_ipv6))) {
             scopeNote = " (not managed by this Worker's zone)";
-          } else if (data.found_in_zone === false && !data.configured_ip && !data.configured_ipv6) {
+          } else if (data.found_in_zone === false && !data.configured_ip && !(ipv6Enabled && data.configured_ipv6)) {
             scopeNote = " (not found anywhere)";
           }
-          setStatusText(
-            idx,
-            `[${nowStamp()}] Check Complete (${hostname})\n` +
-            `Record Type         : ${data.record_type || "-"}\n` +
-            `Proxy Status        : ${proxyDisplay}\n` +
-            `Configured IPv4     : ${data.configured_ip || "None"}${scopeNote}\n` +
-            `Configured IPv6     : ${data.configured_ipv6 || "None"}\n` +
-            `External IPv4 / v6  : ${data.external_ip || "-"} / ${data.external_ipv6 || "None"}\n` +
-            `Record TTL          : ${ttlDisplay}\n` +
-            `Result              : ${data.match ? "Match" : "Mismatch"} (no update)`
-          );
+
+          if (ipv6Enabled) {
+            setStatusText(
+              idx,
+              `[${nowStamp()}] Check Complete (${hostname})\n` +
+              `Record Type         : ${data.record_type || "-"}\n` +
+              `Proxy Status        : ${proxyDisplay}\n` +
+              `Configured IPv4     : ${data.configured_ip || "None"}${scopeNote}\n` +
+              `Configured IPv6     : ${data.configured_ipv6 || "None"}\n` +
+              `External IPv4 / v6  : ${data.external_ip || "-"} / ${data.external_ipv6 || "None"}\n` +
+              `Record TTL          : ${ttlDisplay}\n` +
+              `Result              : ${data.match ? "Match" : "Mismatch"} (no update)`
+            );
+          } else {
+            setStatusText(
+              idx,
+              `[${nowStamp()}] Check Complete (${hostname})\n` +
+              `Record Type         : ${data.record_type || "A"}\n` +
+              `Proxy Status        : ${proxyDisplay}\n` +
+              `Configured DNS IP   : ${data.configured_ip || "None"}${scopeNote}\n` +
+              `Current External IP : ${data.external_ip || "-"}\n` +
+              `Record TTL          : ${ttlDisplay}\n` +
+              `Result              : ${data.match ? "Match" : "Mismatch"} (no update)`
+            );
+          }
         } else if (action === "create") {
           startCheckCountdown(idx);
-          setStatusText(
-            idx,
-            `[${nowStamp()}] Create Hostname (${hostname})\n` +
-            `Record Type            : ${data.record_type || (ipv6Enabled ? "A + AAAA" : "A")}\n` +
-            `Proxy Status           : ${proxyDisplay}\n` +
-            `Created IPv4           : ${data.ip || "None"}\n` +
-            `Created IPv6           : ${ipv6Enabled ? (data.ipv6 || "None") : "Disabled"}\n` +
-            `Record TTL             : ${ttlDisplay}\n` +
-            `Status                 : Created on Cloudflare`
-          );
+          if (ipv6Enabled) {
+            setStatusText(
+              idx,
+              `[${nowStamp()}] Create Hostname (${hostname})\n` +
+              `Record Type            : ${data.record_type || "A + AAAA"}\n` +
+              `Proxy Status           : ${proxyDisplay}\n` +
+              `Created IPv4           : ${data.ip || "None"}\n` +
+              `Created IPv6           : ${data.ipv6 || "None"}\n` +
+              `Record TTL             : ${ttlDisplay}\n` +
+              `Status                 : Created on Cloudflare`
+            );
+          } else {
+            setStatusText(
+              idx,
+              `[${nowStamp()}] Create Hostname (${hostname})\n` +
+              `Record Type            : ${data.record_type || "A"}\n` +
+              `Proxy Status           : ${proxyDisplay}\n` +
+              `Created IP             : ${data.ip || "-"}\n` +
+              `Record TTL             : ${ttlDisplay}\n` +
+              `Status                 : Created on Cloudflare`
+            );
+          }
         } else {
           const modeLabel = action === "force_update" ? "Force Update" : "IP Update";
           if (action === "force_update" || data.updated) startCheckCountdown(idx);
-          setStatusText(
-            idx,
-            `[${nowStamp()}] ${modeLabel} (${hostname})\n` +
-            `Record Type            : ${data.record_type || (ipv6Enabled ? "A + AAAA" : "A")}\n` +
-            `Proxy Status           : ${proxyDisplay}\n` +
-            `Previous IPv4 / v6     : ${data.previous_ip || "None"} / ${data.previous_ipv6 || "None"}\n` +
-            `New IPv4 / v6          : ${data.ip || "None"} / ${ipv6Enabled ? (data.ipv6 || "None") : (data.ipv6 || "Disabled")}\n` +
-            `Record TTL             : ${ttlDisplay}\n` +
-            `Status                 : ${data.updated ? "Updated on Cloudflare" : "No update needed"}`
-          );
+          if (ipv6Enabled) {
+            setStatusText(
+              idx,
+              `[${nowStamp()}] ${modeLabel} (${hostname})\n` +
+              `Record Type            : ${data.record_type || "A + AAAA"}\n` +
+              `Proxy Status           : ${proxyDisplay}\n` +
+              `Previous IPv4 / v6     : ${data.previous_ip || "None"} / ${data.previous_ipv6 || "None"}\n` +
+              `New IPv4 / v6          : ${data.ip || "None"} / ${data.ipv6 || "None"}\n` +
+              `Record TTL             : ${ttlDisplay}\n` +
+              `Status                 : ${data.updated ? "Updated on Cloudflare" : "No update needed"}`
+            );
+          } else {
+            setStatusText(
+              idx,
+              `[${nowStamp()}] ${modeLabel} (${hostname})\n` +
+              `Record Type            : ${data.record_type || "A"}\n` +
+              `Proxy Status           : ${proxyDisplay}\n` +
+              `Previous Configured IP : ${data.previous_ip || "None"}\n` +
+              `New updated IP is      : ${data.ip || "-"}\n` +
+              `Record TTL             : ${ttlDisplay}\n` +
+              `Status                 : ${data.updated ? "Updated on Cloudflare" : "No update needed"}`
+            );
+          }
         }
       } catch (err) {
         setStatusText(idx, `[${nowStamp()}] Error (${hostname})\nDetails : ${err.message}`);
@@ -895,7 +953,7 @@
               <label style="margin-bottom:4px;">Record Mode:</label>
               <label class="proxy-toggle" for="proxy-${idx}" title="Toggle DNS Only or Proxied">
                 <span id="proxylabel-${idx}" class="${slot.proxied ? "proxy-label-active" : ""}">${slot.proxied ? "Proxied" : "DNS Only"}</span>
-                <span class="switch">
+                <span class="switch proxy-switch">
                   <input type="checkbox" id="proxy-${idx}" ${slot.proxied ? "checked" : ""} />
                   <span class="slider"></span>
                 </span>
@@ -912,8 +970,8 @@
           <pre class="status-box" id="status-${idx}">[${nowStamp()}] Ready
 Record Type         : -
 Proxy Status        : -
-Configured IPv4     : -
-Configured IPv6     : -
+Configured DNS IP   : -
+Current External IP : -
 Record TTL          : -</pre>
         `;
 

@@ -639,7 +639,7 @@ async function createCloudflareRecords(apiToken, zoneId, hostname, targetIpv4, t
     hostname: cleanHost,
     record_type: recordType,
     ip: createdA?.content || targetIpv4 || null,
-    ipv6: createdAaaa?.content || (enableIpv6 ? targetIpv6 : null),
+    ipv6: enableIpv6 ? (createdAaaa?.content || targetIpv6 || null) : null,
     ttl: reportedTtl,
     proxied: savedProxied,
     proxy_status: savedProxied ? "Proxied" : "DNS Only",
@@ -669,7 +669,6 @@ async function updateCloudflareRecords(apiToken, zoneId, hostname, targetIpv4, t
   const prevIpv6 = state.aaaaRecord?.content || null;
 
   const finalIpv4 = targetIpv4 || prevIpv4;
-  // Only set or update AAAA when enableIpv6 is explicitly enabled
   const finalIpv6 = enableIpv6 ? (targetIpv6 || prevIpv6) : null;
 
   const aNeedsWrite = Boolean(finalIpv4) && (
@@ -697,9 +696,9 @@ async function updateCloudflareRecords(apiToken, zoneId, hostname, targetIpv4, t
       proxied: Boolean(state.proxied),
       proxy_status: state.proxied ? "Proxied" : "DNS Only",
       previous_ip: prevIpv4,
-      previous_ipv6: prevIpv6,
+      previous_ipv6: enableIpv6 ? prevIpv6 : null,
       ip: finalIpv4,
-      ipv6: enableIpv6 ? finalIpv6 : prevIpv6,
+      ipv6: enableIpv6 ? finalIpv6 : null,
       ttl: state.ttl,
     });
   }
@@ -737,9 +736,9 @@ async function updateCloudflareRecords(apiToken, zoneId, hostname, targetIpv4, t
     hostname: cleanHost,
     record_type: recordType,
     previous_ip: prevIpv4,
-    previous_ipv6: prevIpv6,
+    previous_ipv6: enableIpv6 ? prevIpv6 : null,
     ip: updatedA?.content || finalIpv4 || null,
-    ipv6: updatedAaaa?.content || (enableIpv6 ? finalIpv6 : prevIpv6) || null,
+    ipv6: enableIpv6 ? (updatedAaaa?.content || finalIpv6 || null) : null,
     ttl: reportedTtl,
     proxied: savedProxied,
     proxy_status: savedProxied ? "Proxied" : "DNS Only",
@@ -986,7 +985,6 @@ export default {
     const hostname = normalizeHostname(payload?.hostname);
     const customIp = String(payload?.ip || "").trim();
     const customIpv6 = String(payload?.ipv6 || "").trim();
-    // Only enable AAAA if enable_ipv6 is explicitly true (or a custom ipv6 was sent without enable_ipv6 === false)
     const enableIpv6 = payload?.enable_ipv6 === true || (payload?.enable_ipv6 !== false && Boolean(customIpv6));
     const ttl = Number(payload?.ttl ?? 1);
     const requestedProxied = typeof payload?.proxied === "boolean" ? payload.proxied : null;
@@ -1000,7 +998,7 @@ export default {
 
     try {
       const externalIpv4 = await detectExternalIpv4(request).catch(() => null);
-      const externalIpv6 = (enableIpv6 || action === "check")
+      const externalIpv6 = enableIpv6
         ? await detectExternalIpv6(request).catch(() => null)
         : null;
 
@@ -1040,11 +1038,13 @@ export default {
       }
 
       const configuredIpv4 = recState.configuredIpv4 || dnsInfo.ipv4 || null;
-      const configuredIpv6 = recState.configuredIpv6 || dnsInfo.ipv6 || null;
-      const effectiveRecordType = recState.found ? recState.recordType : dnsInfo.recordType;
+      const configuredIpv6 = enableIpv6 ? (recState.configuredIpv6 || dnsInfo.ipv6 || null) : null;
+      const effectiveRecordType = enableIpv6
+        ? (recState.found ? recState.recordType : dnsInfo.recordType)
+        : (recState.aRecord || dnsInfo.ipv4 ? "A" : "None");
 
       if (action === "check") {
-        if (!recState.found && !dnsInfo.ipv4 && !dnsInfo.ipv6) {
+        if (!recState.found && !dnsInfo.ipv4 && !(enableIpv6 && dnsInfo.ipv6)) {
           return jsonResponse(
             {
               ok: false,
@@ -1073,12 +1073,12 @@ export default {
           proxied: proxiedFlag,
           proxy_status: proxyStatus,
           configured_ip: configuredIpv4,
-          configured_ipv6: configuredIpv6,
+          configured_ipv6: enableIpv6 ? configuredIpv6 : null,
           external_ip: externalIpv4,
-          external_ipv6: externalIpv6,
+          external_ipv6: enableIpv6 ? externalIpv6 : null,
           ttl: recState.ttl,
           found_in_zone: recState.found,
-          match: Boolean(ipv4Match && ipv6Match && (configuredIpv4 || configuredIpv6)),
+          match: Boolean(ipv4Match && ipv6Match && (configuredIpv4 || (enableIpv6 && configuredIpv6))),
         });
       }
 
