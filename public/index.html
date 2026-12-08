@@ -125,6 +125,16 @@
       font-size: 14px;
     }
     label { display: block; font-size: 12px; font-weight: 600; margin-bottom: 2px; color: var(--text); }
+    .inline-check {
+      margin: 0;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      cursor: pointer;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text);
+    }
     .row-inline { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
     input[type="text"],
     input[type="password"],
@@ -346,6 +356,7 @@
         worker: getBaseUrl(),
         secret: "",
         ip: "",
+        enableIpv6: false,
         ipv6: "",
         ttl: 1,
         proxied: false,
@@ -598,16 +609,20 @@
 
       const list = Array.isArray(data.slots) && data.slots.length > 0 ? data.slots : [];
       slots = list.length
-        ? list.map((s) => ({
-            enabled: s.enabled !== false,
-            hostname: String(s.hostname || ""),
-            worker: String(s.worker || fallbackWorker),
-            secret: String(s.secret || ""),
-            ip: String(s.ip || ""),
-            ipv6: String(s.ipv6 || ""),
-            ttl: Number(s.ttl) || 1,
-            proxied: Boolean(s.proxied),
-          }))
+        ? list.map((s) => {
+            const savedIpv6 = String(s.ipv6 || "");
+            return {
+              enabled: s.enabled !== false,
+              hostname: String(s.hostname || ""),
+              worker: String(s.worker || fallbackWorker),
+              secret: String(s.secret || ""),
+              ip: String(s.ip || ""),
+              enableIpv6: typeof s.enableIpv6 === "boolean" ? s.enableIpv6 : Boolean(savedIpv6.trim()),
+              ipv6: savedIpv6,
+              ttl: Number(s.ttl) || 1,
+              proxied: Boolean(s.proxied),
+            };
+          })
         : [emptySlot()];
 
       renderGrid();
@@ -622,7 +637,8 @@
         worker: normalizeWorkerUrl(s.worker, fallbackWorker),
         secret: s.secret.trim(),
         ip: s.ip.trim(),
-        ipv6: (s.ipv6 || "").trim(),
+        enableIpv6: Boolean(s.enableIpv6),
+        ipv6: s.enableIpv6 ? (s.ipv6 || "").trim() : "",
         ttl: Number(s.ttl) || 1,
         proxied: Boolean(s.proxied),
       }));
@@ -656,6 +672,13 @@
       }
     }
 
+    function toggleIpv6Field(idx, enabled) {
+      const wrap = document.getElementById(`ipv6wrap-${idx}`);
+      if (wrap) {
+        wrap.classList.toggle("hidden", !enabled);
+      }
+    }
+
     function startCheckCountdown(idx) {
       const prev = checkTimers.get(idx);
       if (prev) clearInterval(prev);
@@ -684,6 +707,7 @@
         return;
       }
 
+      const ipv6Enabled = Boolean(slot.enableIpv6);
       const workerUrl = normalizeWorkerUrl(slot.worker, getBaseUrl());
       const card = document.getElementById(`card-${idx}`);
       const btns = card ? card.querySelectorAll("button.act-btn") : [];
@@ -701,7 +725,7 @@
             action,
             hostname,
             ip: slot.ip.trim(),
-            ipv6: (slot.ipv6 || "").trim(),
+            ipv6: ipv6Enabled ? (slot.ipv6 || "").trim() : "",
             ttl: Number(slot.ttl) || 1,
             proxied: Boolean(slot.proxied),
           }),
@@ -720,7 +744,7 @@
           const ipInput = document.getElementById(`ip-${idx}`);
           if (ipInput) ipInput.value = data.ip;
         }
-        if (!(slot.ipv6 || "").trim() && data.ipv6) {
+        if (ipv6Enabled && !(slot.ipv6 || "").trim() && data.ipv6) {
           slot.ipv6 = data.ipv6;
           const ipv6Input = document.getElementById(`ipv6-${idx}`);
           if (ipv6Input) ipv6Input.value = data.ipv6;
@@ -759,7 +783,7 @@
           setStatusText(
             idx,
             `[${nowStamp()}] Create Hostname (${hostname})\n` +
-            `Record Type            : ${data.record_type || "A + AAAA"}\n` +
+            `Record Type            : ${data.record_type || (ipv6Enabled ? "A + AAAA" : "A")}\n` +
             `Proxy Status           : ${proxyDisplay}\n` +
             `Created IPv4           : ${data.ip || "None"}\n` +
             `Created IPv6           : ${data.ipv6 || "None"}\n` +
@@ -772,7 +796,7 @@
           setStatusText(
             idx,
             `[${nowStamp()}] ${modeLabel} (${hostname})\n` +
-            `Record Type            : ${data.record_type || "A + AAAA"}\n` +
+            `Record Type            : ${data.record_type || (ipv6Enabled ? "A + AAAA" : "A")}\n` +
             `Proxy Status           : ${proxyDisplay}\n` +
             `Previous IPv4 / v6     : ${data.previous_ip || "None"} / ${data.previous_ipv6 || "None"}\n` +
             `New IPv4 / v6          : ${data.ip || "None"} / ${data.ipv6 || "None"}\n` +
@@ -817,11 +841,13 @@
           .map(([label, secs]) => `<option value="${secs}" ${Number(slot.ttl) === secs ? "selected" : ""}>${label}</option>`)
           .join("");
 
+        const ipv6Enabled = Boolean(slot.enableIpv6);
+
         card.innerHTML = `
           <div class="card-head">
             <span>Updater ${idx + 1}</span>
             <div style="display:flex;align-items:center;gap:8px;">
-              <label style="margin:0;display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-weight:600;">
+              <label class="inline-check">
                 <input type="checkbox" ${slot.enabled ? "checked" : ""} id="en-${idx}" />
                 Enabled
               </label>
@@ -839,18 +865,24 @@
           <div>
             <div class="row-inline">
               <label for="secret-${idx}" style="margin:0;">DDNS Secret:</label>
-              <label style="margin:0;display:inline-flex;align-items:center;gap:4px;font-weight:400;cursor:pointer;">
+              <label class="inline-check" style="font-weight:400;">
                 <input type="checkbox" id="showsec-${idx}" /> Show
               </label>
             </div>
             <input type="password" id="secret-${idx}" value="${escapeAttr(slot.secret)}" />
           </div>
           <div>
-            <label for="ip-${idx}">IPv4 Address (A Record — Custom or Detected):</label>
+            <div class="row-inline">
+              <label for="ip-${idx}" style="margin:0;">IPv4 Address (A Record):</label>
+              <label class="inline-check">
+                <input type="checkbox" ${ipv6Enabled ? "checked" : ""} id="enipv6-${idx}" />
+                Enable IPv6 (AAAA)
+              </label>
+            </div>
             <input type="text" id="ip-${idx}" placeholder="Leave blank for detected IPv4" value="${escapeAttr(slot.ip)}" />
           </div>
-          <div>
-            <label for="ipv6-${idx}">IPv6 Address (AAAA Record — Custom or Detected):</label>
+          <div id="ipv6wrap-${idx}" class="${ipv6Enabled ? "" : "hidden"}">
+            <label for="ipv6-${idx}">IPv6 Address (AAAA Record):</label>
             <input type="text" id="ipv6-${idx}" placeholder="Leave blank for detected IPv6" value="${escapeAttr(slot.ipv6 || "")}" />
           </div>
           <div class="row-inline">
@@ -892,6 +924,10 @@ Record TTL          : -</pre>
         bind(`worker-${idx}`, "input", (e) => { slots[idx].worker = e.target.value; });
         bind(`secret-${idx}`, "input", (e) => { slots[idx].secret = e.target.value; });
         bind(`ip-${idx}`, "input", (e) => { slots[idx].ip = e.target.value; });
+        bind(`enipv6-${idx}`, "change", (e) => {
+          slots[idx].enableIpv6 = Boolean(e.target.checked);
+          toggleIpv6Field(idx, slots[idx].enableIpv6);
+        });
         bind(`ipv6-${idx}`, "input", (e) => { slots[idx].ipv6 = e.target.value; });
         bind(`ttl-${idx}`, "change", (e) => { slots[idx].ttl = Number(e.target.value) || 1; });
         bind(`proxy-${idx}`, "change", (e) => {

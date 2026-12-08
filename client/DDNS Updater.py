@@ -10,7 +10,6 @@ import time
 import tkinter as tk
 from tkinter import ttk
 import urllib.error
-import urllib.parse
 import urllib.request
 
 try:
@@ -28,7 +27,7 @@ MAX_UPDATERS_LIMIT = 50
 INTERVAL_SECONDS = 3600  # 1 hour
 
 DEFAULT_WIN_W = 520
-DEFAULT_WIN_H = 685
+DEFAULT_WIN_H = 660
 
 TTL_OPTIONS: list[tuple[str, int]] = [
     ("Auto", 1),
@@ -272,13 +271,16 @@ def load_all_parameters() -> tuple[int, list[dict]]:
         if section_name in config:
             sec = config[section_name]
             enabled = sec.getboolean("enabled", fallback=(idx == 1 and not ini_exists))
+            ipv6_val = sec.get("ipv6", "").strip()
+            enable_ipv6 = sec.getboolean("enable_ipv6", fallback=bool(ipv6_val))
             slots.append({
                 "enabled": enabled,
                 "hostname": sec.get("hostname", "").strip(),
                 "worker": sec.get("worker", "").strip(),
                 "secret": sec.get("secret", "").strip(),
                 "ip": sec.get("ip", "").strip(),
-                "ipv6": sec.get("ipv6", "").strip(),
+                "enable_ipv6": enable_ipv6,
+                "ipv6": ipv6_val,
                 "ttl": _normalize_ttl_label(sec.get("ttl", "")),
                 "proxied": sec.getboolean("proxied", fallback=False),
             })
@@ -289,6 +291,7 @@ def load_all_parameters() -> tuple[int, list[dict]]:
                 "worker": "",
                 "secret": "",
                 "ip": "",
+                "enable_ipv6": False,
                 "ipv6": "",
                 "ttl": "",
                 "proxied": False,
@@ -303,13 +306,15 @@ def write_all_parameters(max_updaters: int, slots_data: list[dict]) -> None:
     config["settings"] = {"max_updaters": str(clean_max)}
     for idx in range(1, clean_max + 1):
         item = slots_data[idx - 1] if idx - 1 < len(slots_data) else {}
+        ipv6_enabled = bool(item.get("enable_ipv6", False))
         config[f"updater_{idx}"] = {
             "enabled": "true" if item.get("enabled") else "false",
             "hostname": str(item.get("hostname", "")).strip(),
             "worker": str(item.get("worker", "")).strip(),
             "secret": str(item.get("secret", "")).strip(),
             "ip": str(item.get("ip", "")).strip(),
-            "ipv6": str(item.get("ipv6", "")).strip(),
+            "enable_ipv6": "true" if ipv6_enabled else "false",
+            "ipv6": str(item.get("ipv6", "")).strip() if ipv6_enabled else "",
             "ttl": _normalize_ttl_label(item.get("ttl", "")),
             "proxied": "true" if item.get("proxied") else "false",
         }
@@ -438,6 +443,7 @@ class UpdaterColumnUI:
         self.worker_var = tk.StringVar(value=initial["worker"])
         self.secret_var = tk.StringVar(value=initial["secret"])
         self.ip_var = tk.StringVar(value=initial.get("ip", ""))
+        self.enable_ipv6_var = tk.BooleanVar(value=bool(initial.get("enable_ipv6", False)))
         self.ipv6_var = tk.StringVar(value=initial.get("ipv6", ""))
         self.ttl_var = tk.StringVar(value=initial.get("ttl", ""))
         self.proxied_var = tk.BooleanVar(value=bool(initial.get("proxied", False)))
@@ -486,12 +492,23 @@ class UpdaterColumnUI:
         self.secret_entry.grid(row=5, column=0, sticky=tk.EW, pady=(0, 4))
         attach_edit_context_menu(self.secret_entry)
 
-        ttk.Label(self.card, text="IPv4 (A Record):").grid(row=6, column=0, sticky=tk.W, pady=(1, 1))
+        ip4_hdr = ttk.Frame(self.card)
+        ip4_hdr.grid(row=6, column=0, sticky=tk.EW, pady=(1, 1))
+        ttk.Label(ip4_hdr, text="IPv4 (A Record):").pack(side=tk.LEFT)
+        ttk.Checkbutton(
+            ip4_hdr,
+            text="Enable IPv6 (AAAA)",
+            variable=self.enable_ipv6_var,
+            command=self._toggle_ipv6,
+        ).pack(side=tk.RIGHT)
+
         self.ip_entry = ttk.Entry(self.card, textvariable=self.ip_var, width=28)
         self.ip_entry.grid(row=7, column=0, sticky=tk.EW, pady=(0, 4))
         attach_edit_context_menu(self.ip_entry)
 
-        ttk.Label(self.card, text="IPv6 (AAAA Record):").grid(row=8, column=0, sticky=tk.W, pady=(1, 1))
+        self.ipv6_label = ttk.Label(self.card, text="IPv6 (AAAA Record):")
+        self.ipv6_label.grid(row=8, column=0, sticky=tk.W, pady=(1, 1))
+
         self.ipv6_entry = ttk.Entry(self.card, textvariable=self.ipv6_var, width=28)
         self.ipv6_entry.grid(row=9, column=0, sticky=tk.EW, pady=(0, 4))
         attach_edit_context_menu(self.ipv6_entry)
@@ -566,10 +583,24 @@ class UpdaterColumnUI:
         )
         self.status_label.grid(row=15, column=0, sticky=tk.W)
 
+        self._apply_ipv6_visibility(resize=False)
         self.apply_visibility()
 
     def _toggle_secret(self) -> None:
         self.secret_entry.configure(show="" if self.show_secret_var.get() else "*")
+
+    def _apply_ipv6_visibility(self, resize: bool = True) -> None:
+        if self.enable_ipv6_var.get():
+            self.ipv6_label.grid()
+            self.ipv6_entry.grid()
+        else:
+            self.ipv6_label.grid_remove()
+            self.ipv6_entry.grid_remove()
+        if resize:
+            self.app.auto_resize_horizontal()
+
+    def _toggle_ipv6(self) -> None:
+        self._apply_ipv6_visibility(resize=True)
 
     def apply_visibility(self) -> None:
         if self.enabled_var.get():
@@ -610,7 +641,12 @@ class UpdaterColumnUI:
 
     def set_ipv6_field_if_empty(self, ipv6_value: str) -> None:
         def apply() -> None:
-            if not self.app.closing and not self.ipv6_var.get().strip() and ipv6_value:
+            if (
+                not self.app.closing
+                and self.enable_ipv6_var.get()
+                and not self.ipv6_var.get().strip()
+                and ipv6_value
+            ):
                 self.ipv6_var.set(ipv6_value)
 
         _run_on_main(self.app, apply)
@@ -623,13 +659,15 @@ class UpdaterColumnUI:
         _run_on_main(self.app, apply)
 
     def to_dict(self) -> dict:
+        ipv6_enabled = bool(self.enable_ipv6_var.get())
         return {
             "enabled": bool(self.enabled_var.get()),
             "hostname": self.hostname_var.get().strip(),
             "worker": normalize_worker_url(self.worker_var.get()),
             "secret": self.secret_var.get().strip(),
             "ip": self.ip_var.get().strip(),
-            "ipv6": self.ipv6_var.get().strip(),
+            "enable_ipv6": ipv6_enabled,
+            "ipv6": self.ipv6_var.get().strip() if ipv6_enabled else "",
             "ttl": _normalize_ttl_label(self.ttl_var.get()),
             "proxied": bool(self.proxied_var.get()),
         }
@@ -789,6 +827,8 @@ class HorizontalDdnsGuiApp:
         for slot_ui, data in zip(self.slots, serialized):
             slot_ui.worker_var.set(data["worker"])
             slot_ui.ttl_var.set(data["ttl"])
+            if not data["enable_ipv6"]:
+                slot_ui.ipv6_var.set("")
         try:
             write_all_parameters(self.max_updaters, serialized)
             self.shared_info_var.set(f"Saved at {time.strftime('%H:%M:%S')}")
@@ -807,7 +847,8 @@ class HorizontalDdnsGuiApp:
         worker = slot.worker_var.get().strip()
         secret = slot.secret_var.get().strip()
         custom_ip_input = slot.ip_var.get().strip()
-        custom_ipv6_input = slot.ipv6_var.get().strip()
+        ipv6_enabled = bool(slot.enable_ipv6_var.get())
+        custom_ipv6_input = slot.ipv6_var.get().strip() if ipv6_enabled else ""
         ttl_label = slot.ttl_var.get().strip()
         proxied_flag = bool(slot.proxied_var.get())
 
@@ -844,7 +885,7 @@ class HorizontalDdnsGuiApp:
 
                     if external_ip and external_ip != "-":
                         slot.set_ip_field_if_empty(external_ip)
-                    if external_ipv6 and external_ipv6 != "-":
+                    if ipv6_enabled and external_ipv6 and external_ipv6 != "-":
                         slot.set_ipv6_field_if_empty(external_ipv6)
 
                     found_in_zone = result.get("found_in_zone")
@@ -868,11 +909,13 @@ class HorizontalDdnsGuiApp:
                     return
 
                 desired_ip = validate_ipv4(custom_ip_input) if custom_ip_input else get_external_ipv4()
-                desired_ipv6 = validate_ipv6(custom_ipv6_input) if custom_ipv6_input else (get_external_ipv6() or "")
+                desired_ipv6 = ""
+                if ipv6_enabled:
+                    desired_ipv6 = validate_ipv6(custom_ipv6_input) if custom_ipv6_input else (get_external_ipv6() or "")
 
                 if not custom_ip_input:
                     slot.set_ip_field_if_empty(desired_ip)
-                if not custom_ipv6_input and desired_ipv6:
+                if ipv6_enabled and not custom_ipv6_input and desired_ipv6:
                     slot.set_ipv6_field_if_empty(desired_ipv6)
 
                 result = call_ddns_worker(
@@ -886,13 +929,13 @@ class HorizontalDdnsGuiApp:
                     proxied_flag,
                 )
                 updated_ip = str(result.get("ip") or desired_ip or "").strip() or "None"
-                updated_ipv6 = str(result.get("ipv6") or desired_ipv6 or "").strip() or "None"
+                updated_ipv6 = (str(result.get("ipv6") or desired_ipv6 or "").strip() or "None") if ipv6_enabled else "Disabled"
                 previous_ip = str(result.get("previous_ip") or "").strip() or "None"
-                previous_ipv6 = str(result.get("previous_ipv6") or "").strip() or "None"
+                previous_ipv6 = (str(result.get("previous_ipv6") or "").strip() or "None") if ipv6_enabled else "Disabled"
                 did_update = bool(result.get("updated"))
                 did_create = bool(result.get("created"))
                 ttl_display = format_record_ttl(result.get("ttl"))
-                returned_type = str(result.get("record_type") or result.get("type") or "A + AAAA")
+                returned_type = str(result.get("record_type") or result.get("type") or ("A + AAAA" if ipv6_enabled else "A"))
                 returned_proxied = result.get("proxied") if isinstance(result.get("proxied"), bool) else None
                 displayed_proxy = str(
                     result.get("proxy_status")
