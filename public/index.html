@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Referrer-Policy" content="no-referrer" />
   <title>DDNS Updater — Standalone HTML</title>
   <style>
     :root {
@@ -285,7 +286,7 @@
         <span class="topbar-title">DDNS Updater</span>
         <button class="btn-primary" id="saveAllBtn" type="button">Save Parameters</button>
         <button class="btn-secondary" id="addSlotBtn" type="button">+ Add Updater</button>
-        <span class="muted" id="saveStatus">Encrypted KV storage ready</span>
+        <span class="muted" id="saveStatus">KV storage ready</span>
       </div>
       <div class="topbar-right">
         <label class="theme-toggle" for="themeSwitch" title="Toggle dark / light mode">
@@ -370,8 +371,14 @@
     function normalizeWorkerUrl(raw, fallback = "") {
       const trimmed = (raw || "").trim().replace(/\/+$/, "");
       if (!trimmed) return fallback;
-      if (!/^https?:\/\//i.test(trimmed)) return "https://" + trimmed;
-      return trimmed;
+      const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : "https://" + trimmed;
+      try {
+        const parsed = new URL(withScheme);
+        if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return "";
+        return parsed.origin + parsed.pathname.replace(/\/+$/, "");
+      } catch (_) {
+        return "";
+      }
     }
 
     function getBaseUrl() {
@@ -453,7 +460,7 @@
 
     async function apiPost(path, body, useAuth = true) {
       const base = getBaseUrl();
-      if (!base) return { status: 400, ok: false, data: { error: "Enter your Worker Base URL first." } };
+      if (!base) return { status: 400, ok: false, data: { error: "Enter a valid Worker Base URL first." } };
       const headers = { "Content-Type": "application/json" };
       if (useAuth && sessionToken) headers["Authorization"] = "Bearer " + sessionToken;
       const res = await fetch(base + path, {
@@ -465,6 +472,7 @@
       if (res.status === 401 && useAuth) {
         sessionToken = "";
         sessionStorage.removeItem(SESSION_KEY);
+        clearAllTimers();
         clearSensitiveUi();
         showView("login");
       }
@@ -473,6 +481,9 @@
 
     function clearSensitiveUi() {
       currentUsername = "Admin";
+      slots = [];
+      const grid = document.getElementById("cardsGrid");
+      if (grid) grid.innerHTML = "";
       document.getElementById("userBadge").textContent = "";
       document.getElementById("loginPass").value = "";
       document.getElementById("newPass1").value = "";
@@ -509,6 +520,7 @@
 
       sessionToken = data.token;
       sessionStorage.setItem(SESSION_KEY, sessionToken);
+      document.getElementById("loginPass").value = "";
       setLoggedInUser(data.username);
 
       if (data.mustChangePassword) {
@@ -630,7 +642,8 @@
         : [emptySlot()];
 
       renderGrid();
-      document.getElementById("saveStatus").textContent = "Loaded from encrypted KV";
+      const modeLabel = data.encrypted ? "encrypted KV" : "KV";
+      document.getElementById("saveStatus").textContent = `Loaded from ${modeLabel}`;
     }
 
     async function saveStateToKv(showMsg = true) {
@@ -654,7 +667,8 @@
         return;
       }
       if (showMsg) {
-        statusEl.innerHTML = `<span class="ok-text">Saved (encrypted) at ${new Date().toLocaleTimeString()}</span>`;
+        const encTag = data.encrypted ? " (encrypted)" : "";
+        statusEl.innerHTML = `<span class="ok-text">Saved${encTag} at ${new Date().toLocaleTimeString()}</span>`;
       }
     }
 
@@ -733,6 +747,11 @@
 
       const ipv6Enabled = Boolean(slot.enableIpv6);
       const workerUrl = normalizeWorkerUrl(slot.worker, getBaseUrl());
+      if (!workerUrl) {
+        setStatusText(idx, `[${nowStamp()}] Error\nInvalid Worker URL.`);
+        return;
+      }
+
       const card = document.getElementById(`card-${idx}`);
       const btns = card ? card.querySelectorAll("button.act-btn") : [];
       btns.forEach((b) => (b.disabled = true));

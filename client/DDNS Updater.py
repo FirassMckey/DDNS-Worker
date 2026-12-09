@@ -10,6 +10,7 @@ import time
 import tkinter as tk
 from tkinter import ttk
 import urllib.error
+import urllib.parse
 import urllib.request
 
 try:
@@ -153,15 +154,20 @@ def normalize_worker_url(worker_input: str) -> str:
         return ""
     if not cleaned.startswith(("https://", "http://")):
         cleaned = f"https://{cleaned}"
-    return cleaned
+    parsed = urllib.parse.urlparse(cleaned)
+    if parsed.scheme != "https" or not parsed.netloc:
+        return ""
+    return urllib.parse.urlunparse((parsed.scheme, parsed.netloc, parsed.path.rstrip("/"), "", "", ""))
 
 
 def get_ssl_context() -> ssl.SSLContext:
     try:
         import certifi
-        return ssl.create_default_context(cafile=certifi.where())
+        ctx = ssl.create_default_context(cafile=certifi.where())
     except ImportError:
-        return ssl.create_default_context()
+        ctx = ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    return ctx
 
 
 SSL_CONTEXT = get_ssl_context()
@@ -378,8 +384,19 @@ def write_all_parameters(max_updaters: int, slots_data: list[dict]) -> None:
             "ttl": _normalize_ttl_label(item.get("ttl", "")),
             "proxied": "true" if item.get("proxied") else "false",
         }
-    with open(INI_PATH, "w", encoding="utf-8") as f:
+
+    tmp_path = f"{INI_PATH}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
         config.write(f)
+    try:
+        os.chmod(tmp_path, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp_path, INI_PATH)
+    try:
+        os.chmod(INI_PATH, 0o600)
+    except OSError:
+        pass
 
 
 def get_external_ipv4() -> str:
@@ -416,17 +433,13 @@ def _parse_worker_error(raw_body: str, status_code: int, fallback_reason: str) -
             msg = str(data.get("error") or "").strip()
             code = str(data.get("error_code") or "").strip()
             if msg:
-                print(msg)
                 return msg
             if code:
-                print(code)
                 return code
     except (json.JSONDecodeError, TypeError, ValueError):
         pass
 
-    generic_msg = f"Request failed with status {status_code}"
-    print(generic_msg)
-    return generic_msg
+    return f"Request failed with status {status_code}"
 
 
 def call_ddns_worker(
@@ -442,7 +455,7 @@ def call_ddns_worker(
 ) -> dict:
     worker_url = normalize_worker_url(worker_input)
     if not worker_url.startswith("https://"):
-        raise ValueError("Worker domain / URL must use https://")
+        raise ValueError("Worker domain / URL must use a valid https:// URL")
     if not secret:
         raise RuntimeError("Invalid DDNS secret")
 
