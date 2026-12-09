@@ -727,6 +727,20 @@ class UpdaterColumnUI:
 
         _run_on_main(self.app, apply)
 
+    def set_ip_field(self, ip_value: str) -> None:
+        def apply() -> None:
+            if not self.app.closing and ip_value:
+                self.ip_var.set(ip_value)
+
+        _run_on_main(self.app, apply)
+
+    def set_ipv6_field(self, ipv6_value: str) -> None:
+        def apply() -> None:
+            if not self.app.closing and self.enable_ipv6_var.get() and ipv6_value:
+                self.ipv6_var.set(ipv6_value)
+
+        _run_on_main(self.app, apply)
+
     def set_ip_field_if_empty(self, ip_value: str) -> None:
         def apply() -> None:
             if not self.app.closing and not self.ip_var.get().strip():
@@ -980,9 +994,9 @@ class HorizontalDdnsGuiApp:
                     is_match = bool(result.get("match"))
 
                     if external_ip and external_ip != "-":
-                        slot.set_ip_field_if_empty(external_ip)
+                        slot.set_ip_field(external_ip)
                     if ipv6_enabled and external_ipv6 and external_ipv6 != "-":
-                        slot.set_ipv6_field_if_empty(external_ipv6)
+                        slot.set_ipv6_field(external_ipv6)
 
                     slot.sync_controls_from_result(result)
 
@@ -1073,7 +1087,7 @@ class HorizontalDdnsGuiApp:
                             f"Record Type            : {returned_type}\n"
                             f"Proxy Status           : {displayed_proxy}\n"
                             f"Created IP             : {updated_ip}\n"
-                            f"Record TTL             : {ttl_display}\n"
+                            f"Record TTL             : {ttl_display}\n" +
                             f"Status                 : {'Created on Cloudflare' if did_create else 'Not created'}"
                         )
                     return

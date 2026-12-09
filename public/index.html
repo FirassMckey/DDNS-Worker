@@ -767,9 +767,9 @@
           body: JSON.stringify({
             action,
             hostname,
-            ip: slot.ip.trim(),
+            ip: action === "check" ? "" : slot.ip.trim(),
             enable_ipv6: ipv6Enabled,
-            ipv6: ipv6Enabled ? (slot.ipv6 || "").trim() : "",
+            ipv6: action === "check" ? "" : (ipv6Enabled ? (slot.ipv6 || "").trim() : ""),
             ttl: Number(slot.ttl) || 1,
             proxied: Boolean(slot.proxied),
           }),
@@ -783,15 +783,28 @@
           throw new Error(msg);
         }
 
-        if (!slot.ip.trim() && data.ip) {
-          slot.ip = data.ip;
-          const ipInput = document.getElementById(`ip-${idx}`);
-          if (ipInput) ipInput.value = data.ip;
-        }
-        if (ipv6Enabled && !(slot.ipv6 || "").trim() && data.ipv6) {
-          slot.ipv6 = data.ipv6;
-          const ipv6Input = document.getElementById(`ipv6-${idx}`);
-          if (ipv6Input) ipv6Input.value = data.ipv6;
+        if (action === "check") {
+          if (data.external_ip) {
+            slot.ip = data.external_ip;
+            const ipInput = document.getElementById(`ip-${idx}`);
+            if (ipInput) ipInput.value = data.external_ip;
+          }
+          if (ipv6Enabled && data.external_ipv6) {
+            slot.ipv6 = data.external_ipv6;
+            const ipv6Input = document.getElementById(`ipv6-${idx}`);
+            if (ipv6Input) ipv6Input.value = data.external_ipv6;
+          }
+        } else {
+          if (!slot.ip.trim() && data.ip) {
+            slot.ip = data.ip;
+            const ipInput = document.getElementById(`ip-${idx}`);
+            if (ipInput) ipInput.value = data.ip;
+          }
+          if (ipv6Enabled && !(slot.ipv6 || "").trim() && data.ipv6) {
+            slot.ipv6 = data.ipv6;
+            const ipv6Input = document.getElementById(`ipv6-${idx}`);
+            if (ipv6Input) ipv6Input.value = data.ipv6;
+          }
         }
 
         syncControlsFromRecord(idx, data);
