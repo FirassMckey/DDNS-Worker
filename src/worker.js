@@ -203,7 +203,6 @@ async function verifyStoredPassword(password, authRec) {
     const candidate = await hashPasswordPbkdf2(password, authRec.salt);
     return timingSafeEqualStr(candidate, authRec.passwordHash);
   }
-  // Backwards-compatible legacy SHA-256 verification
   const legacyCandidate = await sha256Hex(`${authRec.salt}:${password}`);
   return timingSafeEqualStr(legacyCandidate, authRec.passwordHash);
 }
@@ -395,7 +394,7 @@ async function getSession(request, kvEncKey, authRec) {
   }
 }
 
-function resolveCorsOrigin(request, env, isGuiApi) {
+function resolveCorsOrigin(request, env, _isGuiApi) {
   const reqOrigin = (request.headers.get("Origin") || "").trim();
   if (!reqOrigin) return null;
 
@@ -412,11 +411,6 @@ function resolveCorsOrigin(request, env, isGuiApi) {
 
   if (allowlist.includes(reqOrigin)) {
     return reqOrigin;
-  }
-
-  // Never allow wildcard origins on authenticated GUI state/session endpoints
-  if (isGuiApi) {
-    return null;
   }
 
   return null;
@@ -498,8 +492,6 @@ async function detectExternalIpv4(request) {
   const cfIp = (request.headers.get("CF-Connecting-IP") || "").trim();
   if (isValidIpv4(cfIp)) return cfIp;
 
-  // If CF-Connecting-IP is already a valid IPv6 address, the client connected over IPv6;
-  // do not fall back to ipify.org (which would return the Worker's own outbound IP).
   if (isValidIpv6(cfIp)) return null;
 
   const resp = await fetch("https://api4.ipify.org?format=json", {
@@ -519,8 +511,6 @@ async function detectExternalIpv6(request) {
   const cfIp = (request.headers.get("CF-Connecting-IP") || "").trim();
   if (isValidIpv6(cfIp)) return cfIp;
 
-  // If CF-Connecting-IP is already a valid IPv4 address, the client connected over IPv4;
-  // do not fall back to ipify.org (which would return the Worker's own outbound IPv6).
   if (isValidIpv4(cfIp)) return null;
 
   try {
@@ -968,7 +958,6 @@ export default {
             return jsonResponse({ ok: false, error: "Invalid username or password." }, 401, request, env, true);
           }
 
-          // Upgrade legacy SHA-256 hash transparently on successful login
           if (!String(authRec.passwordHash).startsWith("pbkdf2_v2:")) {
             const newSalt = randomHex(16);
             authRec.salt = newSalt;

@@ -288,15 +288,13 @@ class ProxySwitchWidget(tk.Frame):
         self.canvas.pack(side=tk.LEFT)
         self.canvas.bind("<Button-1>", self._on_click)
 
-        self._trace_id = self.variable.trace_add("write", lambda *_: self._redraw())
+        self.variable.trace_add("write", lambda *_: self._redraw())
         self._redraw()
 
     def _on_click(self, _event=None) -> None:
         if self._disabled:
             return
-        next_val = not bool(self.variable.get())
-        self.variable.set(next_val)
-        self._redraw()
+        self.variable.set(not bool(self.variable.get()))
         if callable(self.command):
             self.command()
 
@@ -426,7 +424,7 @@ def get_external_ipv6() -> str | None:
     return None
 
 
-def _parse_worker_error(raw_body: str, status_code: int, fallback_reason: str) -> str:
+def _parse_worker_error(raw_body: str, status_code: int) -> str:
     try:
         data = json.loads(raw_body)
         if isinstance(data, dict):
@@ -494,11 +492,11 @@ def call_ddns_worker(
         with urllib.request.urlopen(req, timeout=15, context=SSL_CONTEXT) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             if isinstance(data, dict) and data.get("ok") is False:
-                raise RuntimeError(_parse_worker_error(json.dumps(data), resp.status, "Error"))
+                raise RuntimeError(_parse_worker_error(json.dumps(data), resp.status))
             return data
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(_parse_worker_error(body, exc.code, exc.reason)) from exc
+        raise RuntimeError(_parse_worker_error(body, exc.code)) from exc
 
 
 def _run_on_main(app: "HorizontalDdnsGuiApp", func) -> None:
@@ -808,10 +806,6 @@ class HorizontalDdnsGuiApp:
             except OSError as exc:
                 self.shared_info_var.set(f"INI error: {exc.strerror or exc}")
 
-        for slot in self.slots:
-            if slot.enabled_var.get() and slot.hostname_var.get().strip():
-                self.trigger_updater(slot.index, "check")
-
         self.root.after(50, self.auto_resize_horizontal)
         self._tick()
 
@@ -1087,7 +1081,7 @@ class HorizontalDdnsGuiApp:
                             f"Record Type            : {returned_type}\n"
                             f"Proxy Status           : {displayed_proxy}\n"
                             f"Created IP             : {updated_ip}\n"
-                            f"Record TTL             : {ttl_display}\n" +
+                            f"Record TTL             : {ttl_display}\n"
                             f"Status                 : {'Created on Cloudflare' if did_create else 'Not created'}"
                         )
                     return

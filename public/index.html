@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta http-equiv="Referrer-Policy" content="no-referrer" />
   <title>DDNS Updater — Standalone HTML</title>
+  <link rel="icon" type="image/x-icon" href="./app.ico" />
   <style>
     :root {
       --bg: #0b1120;
@@ -339,7 +340,6 @@
       ["15 min", 900], ["30 min", 1800], ["1 hr", 3600], ["2 hr", 7200],
       ["5 hr", 18000], ["12 hr", 43200], ["1 day", 86400],
     ];
-    const TTL_SECONDS_SET = new Set(TTL_CHOICES.map(([, s]) => s));
 
     let sessionToken = sessionStorage.getItem(SESSION_KEY) || "";
     let currentUsername = "Admin";
@@ -699,7 +699,8 @@
         updateProxySwitchLabel(idx, data.proxied);
       }
       const ttlNum = Number(data.ttl);
-      if (Number.isFinite(ttlNum) && TTL_SECONDS_SET.has(ttlNum)) {
+      const validTtl = Number.isFinite(ttlNum) && TTL_CHOICES.some(([, s]) => s === ttlNum);
+      if (validTtl) {
         slots[idx].ttl = ttlNum;
         const ttlSel = document.getElementById(`ttl-${idx}`);
         if (ttlSel) ttlSel.value = String(ttlNum);
