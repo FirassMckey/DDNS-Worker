@@ -488,6 +488,27 @@ async function loadPublicIndexHtml(request, env) {
   });
 }
 
+async function loadPublicIcon(request, env) {
+  if (!env?.ASSETS || typeof env.ASSETS.fetch !== "function") {
+    return new Response("ASSETS binding not configured", { status: 500 });
+  }
+  const assetUrl = new URL("/app.ico", request.url);
+  const assetResp = await env.ASSETS.fetch(new Request(assetUrl.toString(), { method: "GET" }));
+  if (!assetResp.ok) {
+    return new Response("Icon asset not found", { status: 404 });
+  }
+  const iconBytes = await assetResp.arrayBuffer();
+  return new Response(iconBytes, {
+    status: 200,
+    headers: {
+      "Content-Type": "image/x-icon",
+      "Cache-Control": "public, max-age=86400",
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "no-referrer",
+    },
+  });
+}
+
 async function detectExternalIpv4(request) {
   const cfIp = (request.headers.get("CF-Connecting-IP") || "").trim();
   if (isValidIpv4(cfIp)) return cfIp;
@@ -911,6 +932,9 @@ export default {
       }
       if (url.pathname === "/" || url.pathname === "/index.html") {
         return await loadPublicIndexHtml(request, env);
+      }
+      if (url.pathname === "/app.ico" || url.pathname === "/favicon.ico") {
+        return await loadPublicIcon(request, env);
       }
       return new Response("Not Found", { status: 404 });
     }
